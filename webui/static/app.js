@@ -456,7 +456,16 @@ function renderAssets() {
       ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
           <button class="mini-x" data-mdre="1" title="重新读取：md 文件在外面改过之后点一下">${ic('redo', 's')}</button><button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
         : `<div class="drop" data-mdzone="1" data-mdpick="1" style="min-height:72px;flex-direction:row;gap:10px"><div class="big">${ic('doc')}</div><div><b>拖入或点击选择分镜 md</b><br><small>Easy H3 节点用的分镜文件</small></div></div>`}
-      <div class="tip">可选。按 md 里每个分镜块的时间段和提示词逐块生成，点「生成」才开始。</div></div>` : '');
+      <div class="tip">可选。按 md 里每个分镜块的时间段和提示词逐块生成，点「生成」才开始。</div></div>` : '')
+  + (tab === 'ref' || tab === 'fl' ? (() => {
+    const rl = !MDM ? parseRelayPrompt(s.prompt || '') : { segs: [], errors: [], netFrames: 0 };
+    return `<div class="slot"><div class="slot-head"><span class="name">长片接力</span><span class="opt">可选</span></div>
+      ${rl.segs.length
+        ? `<div class="acard rlcard" data-relayopen="1" title="点一下打开「长片接力」弹窗，继续添加或调整段落"><div class="ic">${ic('frames')}</div><div class="t"><b data-rlbadge="1">已编排 ${rl.segs.length} 段接力</b><span>净长约 ${(rl.netFrames / FPS).toFixed(1)} 秒 · 点一下继续添加</span></div>
+            <button class="mini-x" data-relayclr="1" title="去掉接力标记，保留提示词文字">${ic('x', 's')}</button></div>`
+        : `<div class="drop" data-relayopen="1" style="min-height:72px;flex-direction:row;gap:10px"><div class="big">${ic('frames')}</div><div><b>打开长片接力编辑器</b><br><small>单场景分段生成，自定每段秒数与重叠帧</small></div></div>`}
+      <div class="tip">可选。点开浮窗选择时长、重叠帧数并输入提示词，点插入后上方实时显示并自动分段。</div></div>`;
+  })() : '');
   // 参考视频在中间上传：这里只负责把上传进度同步过去
   if (tab === 'ref') { const u = (UPLOADING['ref:video'] || [])[0], el = $('#gUp'); if (u && !el) renderStage(); else if (u && el) el.textContent = u.pct + '%'; }
   fitCast();
@@ -645,6 +654,9 @@ function bindAssets() {
       if (e.target.closest('[data-mdout]')) { e.stopPropagation(); return mdExit(); }
       if (e.target.closest('[data-mdre]')) { e.stopPropagation(); return reloadShotMd(); }
       if (e.target.closest('[data-mdpick]')) { e.stopPropagation(); return pickShotMd(); }
+      if (e.target.closest('[data-relayclr]')) { e.stopPropagation(); return relayClear(); }
+      const ro = e.target.closest('[data-relayopen]');
+      if (ro) { e.stopPropagation(); return relayCard(ro); }
     });
     box.addEventListener('dragover', e => { const z = zone(e); if (!z || _dragTh) return; e.preventDefault(); z.classList.add('over'); });
     box.addEventListener('dragleave', e => { const z = zone(e); if (z && !z.contains(e.relatedTarget)) z.classList.remove('over'); });
@@ -725,10 +737,13 @@ function insert(text) {
   S().prompt = ta.value; save(); autoGrow(); renderComposerBar();
 }
 function autoGrow() { const ta = $('#prompt'); const ph = +localStorage.getItem('h3tela_ph'); if (ph) { ta.style.maxHeight = 'none'; ta.style.height = ph + 'px'; paintPrompt(); return; } ta.style.maxHeight = ''; ta.style.height = 'auto'; ta.style.height = Math.min(220, Math.max(96, ta.scrollHeight)) + 'px'; paintPrompt(); }
-// 提示词里的 <Picture n> <Video n> <d> 在底层镜像里着色，文字本身仍在 textarea 里编辑
+// 提示词里的 <Picture n> <Video n> <d> 和 @接力(...) 在底层镜像里着色，文字本身仍在 textarea 里编辑
 function paintPrompt() {
   const ta = $('#prompt'), hl = $('#promptHl'); if (!hl) return;
-  hl.innerHTML = esc(ta.value).replace(/&lt;(Picture|Video|Audio) ?\d+&gt;/g, m => `<mark>${m}</mark>`).replace(/&lt;\/?d&gt;/g, m => `<mark class="d">${m}</mark>`) + '\n';
+  hl.innerHTML = esc(ta.value)
+    .replace(/^@接力\([^)\r\n]*\)/gm, m => `<mark class="relay">${m}</mark>`)
+    .replace(/&lt;(Picture|Video|Audio) ?\d+&gt;/g, m => `<mark>${m}</mark>`)
+    .replace(/&lt;\/?d&gt;/g, m => `<mark class="d">${m}</mark>`) + '\n';
   hl.scrollTop = ta.scrollTop;
 }
 const canFill = (s = S()) => tab === 'ref' && (s.assets.pics.length > 0 || refmodEntries().some(x => x.kind === 'image'));
@@ -741,11 +756,13 @@ function renderComposerBar() {
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
   const g = tab === 'ref' && guideOf();
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
-  const durS = mdP ? mdP.len : g ? cutLen(g) : s.frames / FPS;
+  const rlP = !t.image && !(tab === 'ref' && MDM) ? parseRelayPrompt(s.prompt || '') : null;
+  const durS = mdP ? mdP.len : (rlP && rlP.segs.length ? rlP.netFrames / FPS : (g ? cutLen(g) : s.frames / FPS));
   const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio;
   const pic = t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
-  const extra = (t.window && s.winOn) || s.sampler || s.steps !== '' || s.cfg !== '';
+  const rlOn = !!(rlP && rlP.segs.length);
+  const extra = (t.window && s.winOn && !rlOn) || s.sampler || s.steps !== '' || s.cfg !== '';
   const pill = (k, icn, html, cls = '') => `<button class="pill ${cls} ${sheetKey === k ? 'on' : ''}" data-sheet="${k}">${ic(icn, 's')}<span>${html}</span></button>`;
   const rmBtns = rmTk.map(r => `<button class="tok rm" data-ins="${esc(r.tag)}" title="RefMod 锁定：点一下或输入 @ 插入 ${esc(r.tag)}（${esc(r.refmod)}）">${ic(r.kind === 'audio' ? 'music' : r.kind === 'video' ? 'video' : 'image', 's')}${esc(r.chipText)}<small>· ${esc(r.chipSub)}</small></button>`).join('');
   let rawPicCursor = 0;
@@ -758,6 +775,7 @@ function renderComposerBar() {
   }).join('');
   $('#compBar').innerHTML = `<div class="tools">` + rmBtns + assetBtns +
     (t.dialogue ? `<button class="tok plain" data-dlg="1">${ic('mic', 's')}台词</button>` : '') +
+    (!t.image && !(tab === 'ref' && MDM) ? `<button class="tok plain ${rlP && rlP.segs.length ? 'rl-on' : ''}" data-relayopen="1" title="打开「长片接力」编辑器：选择每段时长、重叠帧数并插入到提示词，自动分段接力生成">${ic('frames', 's')}长片接力${rlP && rlP.segs.length ? ` (${rlP.segs.length})` : ''}</button>` : '') +
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
     `<button class="tok plain" data-load="1" title="选一个以前生成的视频或图片（也可以直接拖到提示词框里），把当时的提示词、素材和全部参数读回来">${ic('folder', 's')}读取参数</button>` +
@@ -768,7 +786,7 @@ function renderComposerBar() {
     pill('model', 'cpu', `<b>${esc(ck ? shortName(ck.name).replace(/^minimax_h3_/, '') : '没有主模型')}</b><i></i>${esc(pr.name)}`, 'wide') +
     pill('pic', 'single', pic) +
     pill('gen', 'dice', `<b>${s.seedLock ? '种子 ' + s.seed : '随机种子'}</b>${au ? `<i></i>${au}` : ''}`) +
-    pill('more', 'sliders', '更多设置' + (inpMode() ? '<i></i>局部重绘 开' : '') + (t.window && s.winOn ? '<i></i>长视频 开' : '') + (extra ? '<u></u>' : '')) +
+    pill('more', 'sliders', '更多设置' + (inpMode() ? '<i></i>局部重绘 开' : '') + (t.window && s.winOn && !rlOn ? '<i></i>长视频 开' : '') + (extra ? '<u></u>' : '')) +
     `<span class="grow"></span><button class="gen" id="gen"><span class="g-ic">${ic('spark')}</span>生成${n > 1 ? ` × ${n}` : ''}<kbd>Ctrl ↵</kbd></button></div>`;
   $('#gen').onclick = submit;
   if (sheetKey) placeSheet();
@@ -947,12 +965,13 @@ function bindComposer() {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') setTimeout(atUpdate, 0);
   }, true);
   ta.addEventListener('scroll', () => { $('#promptHl').scrollTop = ta.scrollTop; });
-  ta.addEventListener('input', () => { S().prompt = ta.value; save(); autoGrow(); $('.comp-bar .cnt').textContent = ta.value.length + ' 字'; if (!!oneLiner() !== !!$('#compBar .tok.warn')) renderComposerBar(); });
+  ta.addEventListener('input', () => { S().prompt = ta.value; save(); autoGrow(); $('.comp-bar .cnt').textContent = ta.value.length + ' 字'; if (!!oneLiner() !== !!$('#compBar .tok.warn')) renderComposerBar(); refreshRelayUi(); });
   $('#neg').addEventListener('input', e => { S().neg = e.target.value; save(); });
   $('#compBar').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b || b.id === 'gen') return;
     if (b.dataset.sheet) return openSheet(b.dataset.sheet);
     if (b.dataset.look !== undefined) return lookCard(b, +b.dataset.look);
+    if (b.dataset.relayopen) return relayCard(b);
     if (b.dataset.ins) return insert(b.dataset.ins);
     if (b.dataset.dlg) { const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd); return insert(`<d>[Chinese] ${sel || '台词'}</d>`); }
     if (b.dataset.neg) { S().showNeg = !S().showNeg; save(); renderComposer(); return; }
@@ -1128,8 +1147,10 @@ function renderInspector() {
   h += `</div>`;
   h += inpaintSec();
   // —— 长视频
-  if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
-    ${s.winOn ? `<div class="row" style="margin-bottom:6px"><label class="f" style="flex:1;margin:0"><div class="lb">窗口帧数</div><input class="inp num" type="number" id="winF" value="${s.winFrames}"></label>
+  const rlWinLock = !T.image && !(tab === 'ref' && MDM) && parseRelayPrompt(s.prompt || '').segs.length > 0;
+  if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn && !rlWinLock ? 'on' : ''}" id="winT" ${rlWinLock ? 'disabled' : ''}></button></div>
+    ${rlWinLock ? `<div class="hint" style="margin:-6px 0 12px">已开启「长片接力」，当前按接力段逐段生成，已自动停用长视频分窗口（保留各自 CFG 与反向提示词，避免和接力重叠遮罩叠加）。清除接力后恢复。</div>`
+      : s.winOn ? `<div class="row" style="margin-bottom:6px"><label class="f" style="flex:1;margin:0"><div class="lb">窗口帧数</div><input class="inp num" type="number" id="winF" value="${s.winFrames}"></label>
       <label class="f" style="flex:1;margin:0"><div class="lb">重叠帧数</div><input class="inp num" type="number" id="winO" value="${s.winOverlap}"></label></div>
       <div class="hint">按 tela 文档默认 141 / 39。${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准，会自动用平均融合。' : '分段生成后融合，显存不涨。'}</div>
       ${isNew() ? `<div class="f" style="margin:12px 0 0"><div class="lb">窗口衔接</div><div class="seg">${[['', '自动'], ['average', '平均'], ['pin', '接续'], ['warmup', '预热']].map(([v, n]) => `<button data-wblend="${v}" class="${(s.winBlend || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
@@ -1604,11 +1625,11 @@ function inpaintSec() {
     <div class="sec-h" style="margin-top:10px">脸部修复 FaceFix<span class="grow"></span><button class="toggle ${I.facefix ? 'on' : ''}" id="inpFF"></button></div>
     <div class="hint" style="margin:-6px 0 0">只把遮罩那一块裁出来放大、高清重画，再无缝贴回去。脸小、脸糊的成片用它修，比整幅重画快好几倍。</div>` : ''}</div>`;
 }
-function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词、用哪几张图、取视频的哪一段都由它定，其余用页面设置
+function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接力的一段：提示词、帧数由它定，其余用页面设置
   const T = TABS[tab], s = S(), pr = presetOf();
-  if (!o) {
+  if (!o || o.relay) {
     const miss = T.need(s); if (miss) throw new Error(miss);
-    if (!s.prompt.trim()) throw new Error('先写提示词');
+    if (!o && !s.prompt.trim()) throw new Error('先写提示词');
   }
   const prof = profileOf();
   if (!prof.checkpoint) throw new Error('没有找到主模型，检查设置里的模型目录');
@@ -1640,7 +1661,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
     if (refs.length) req.refs = refs;
     if (o && o.first && s.assets.pics[o.first - 1]) req.first_frame = s.assets.pics[o.first - 1].path;
   }
-  const g = tab === 'ref' && (o ? (o.video && guideOf() ? { ...guideOf(), trim: { s: o.video.s, e: o.video.e } } : null) : guideOf());
+  const g = tab === 'ref' && (o && !o.relay ? (o.video && guideOf() ? { ...guideOf(), trim: { s: o.video.s, e: o.video.e } } : null) : guideOf());
   if (g && o && o.pass) trim = { path: g.path, start: o.video.s, end: o.video.e };
   else if (g) {
     // 参考片段按「要生成的帧数」截（比选区多出不到一秒），成片出来后再裁回选区的长度
@@ -1649,13 +1670,13 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
     if (need - cl > 0.02) cut = +cl.toFixed(3);
   }
   const sz = currentSize(); if (sz.size) req.size = sz.size;
-  if (!T.image) req.frames = o ? (g ? trimFrames(g) : framesFor(o.len)) : refFrames();
-  if (o && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
+  if (!T.image) req.frames = o ? (o.frames || (g ? trimFrames(g) : framesFor(o.len))) : refFrames();
+  if (o && !o.frames && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
   if (T.audio) req.audio = (o && o.audio) || s.audio;
   if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
   if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
-  if (!g && req.audio === 'forced' && (o || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
-  if (T.window && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
+  if (!g && req.audio === 'forced' && ((o && !o.relay) || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
+  if (T.window && !(o && o.relay) && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
   const sampler = s.sampler || pr.sampler; if (sampler) req.sampler = sampler;
   const cfg = s.cfg !== '' ? s.cfg : pr.cfg; if (cfg !== undefined && cfg !== '') req.cfg = +cfg;
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
@@ -1669,7 +1690,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   if (pr.opts) opts.push(...pr.opts);
   if (opts.length) req.options = opts;
   const n = T.image ? s.count : 1, seed0 = s.seedLock ? +s.seed : -1;
-  return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: o ? { ...deep(s), prompt: o.prompt, autoFill: false } : deep(s), trim, cut, expand: !o && !!(s.autoFill && canFill()), looks: looksOf(tab),
+  return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: o ? { ...deep(s), prompt: o.prompt, autoFill: false } : deep(s), trim, cut, expand: (!o || o.relay) && !!(s.autoFill && canFill()), looks: looksOf(tab),
     autofix: !o && tab === 'ref' && isNew() && !inpOn && !!s.autoFix,
     inpaint: inpOn ? { mode: inpOn, mask: inpOn === 'mask' ? s.assets.mask[0].path : '', canvas: tab === 'img' ? s.assets.canvas[0].path : '', grow: +I.grow || 0, feather: +I.feather || 0, invert: !!I.invert, denoise: +I.denoise || 1, facefix: !!I.facefix } : null,
     refmods: isNew() ? (s.refmods || []).filter(x => x.name).map(x => ({ name: x.name, strength: +x.strength, copies: +x.copies || 1 })) : [],
@@ -1682,6 +1703,10 @@ async function enqueue(job) {
 }
 async function submit() {
   if (MDM && tab === 'ref') return runShotMd();
+  if (!TABS[tab].image) {
+    const rl = parseRelayPrompt(S().prompt || '');
+    if (rl.segs.length) return runRelay(rl);
+  }
   armSound();
   let jobs;
   try { jobs = buildJobs(); } catch (e) { return toast(e.message, 'err'); }
@@ -1713,7 +1738,7 @@ function estimate(job) {
 function renderStatus() {
   const st = STATUS, t = st.tela || {}, cur = st.current, g = st.gpu || {};
   let cls = t.state, txt;
-  const chOf = j => j && j.chain ? `分镜 ${j.chain.n} · 第 ${j.chain.index + 1}/${j.chain.total} 块` : '';
+  const chOf = j => j && j.chain ? `分镜 ${j.chain.n} · 第 ${j.chain.index + 1}/${j.chain.total} 块` : j && j.relay ? `接力 ${j.relay.n}/${j.relay.total} 段` : '';
   if (cur) { cls = 'busy'; txt = `生成中 · ${chOf(cur) || TABS[cur.tab].short}` + (st.queue.length ? ` · 排队 ${st.queue.length}` : ''); }
   else if (t.state === 'ready') { cls = 'ready'; txt = '就绪 · ' + shortName(t.checkpoint).replace(/^minimax_h3_/, ''); }
   else if (t.state === 'starting') { cls = 'busy'; txt = '正在加载模型…'; }
@@ -1796,9 +1821,10 @@ function renderStatus() {
     });
   }
   renderDock();
-  // 分镜条上的「生成中 / 排队 / 完成」跟着队列变
-  const sig = MDM ? [curId, cur && cur.stage ? 1 : 0, st.queue.map(q => q.id).join(','), HIST.length].join('|') : '';
+  // 分镜条 / 长片接力条上的「生成中 / 排队 / 完成」跟着队列变
+  const sig = (MDM || RL.cid) ? [curId, cur && cur.stage ? 1 : 0, st.queue.map(q => q.id).join(','), HIST.length].join('|') : '';
   if (MDM && sig !== MDM.sig) { MDM.sig = sig; renderMdStrip(); }
+  else if (!MDM && RL.cid && sig !== RL.sig) { RL.sig = sig; renderMdStrip(); }
 }
 const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : '') + (t.async_preview ? 'p' : '') + (t.refmod_present ? 'r' : ''); };
 async function poll() {
@@ -2598,10 +2624,295 @@ function loadShotMd(name, text, src = null, keep = false) {
 function mdKeep() { if (MDM && tab === 'ref') MDM.md.blocks[MDM.cur].prompt = S().prompt; }
 function mdSelect(i) { mdKeep(); MDM.cur = i; ST.ref.prompt = MDM.md.blocks[i].prompt; renderComposer(); }
 function mdExit() { ST.ref.prompt = MDM.own; ST.ref.ratio = MDM.ownRatio; MDM = null; save(); renderComposer(); renderInspector(); renderAssets(); }
+
+// ================================================================== 长片接力
+let RL = { cid: '', sig: '', merge: true };
+let _relayPref = { frames: null, overlap: 1 };
+const RELAY_OV = [
+  [1, '尾帧 (1帧)', '取上一段最后一帧作首帧，连续多段最稳定'],
+  [5, '5 帧', '保留上一段末尾 5 帧底片遮罩接力'],
+  [22, '22 帧', '保留上一段末尾 22 帧底片遮罩接力'],
+  [39, '39 帧', '保留上一段末尾 39 帧底片遮罩接力'],
+  [0, '不重叠', '按顺序连续生成并拼接，不传上一段画面'],
+];
+const RELAY_MAXF = 243;
+const RELAY_VALID = VALID.filter(v => v <= RELAY_MAXF);
+const snapValidFrames = f => VALID.reduce((a, b) => Math.abs(b - f) < Math.abs(a - f) ? b : a, VALID[0]);
+const snapRelayFrames = f => RELAY_VALID.reduce((a, b) => Math.abs(b - f) < Math.abs(a - f) ? b : a, RELAY_VALID[0]);
+
+function parseRelayPrompt(text) {
+  const src = String(text || '');
+  const lines = src.split('\n');
+  const segs = [], errors = [];
+  let cur = null, offset = 0, preText = false;
+  const pushCur = () => {
+    if (!cur) return;
+    cur.prompt = cur.lines.join('\n').trim();
+    segs.push(cur);
+    cur = null;
+  };
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    const m = /^@接力\(([^)\r\n]*)\)\s*(.*)$/.exec(line);
+    if (m) {
+      pushCur();
+      const idx = segs.length;
+      const args = m[1].split(/[,，]/).map(x => x.trim()).filter(Boolean);
+      let frames = snapRelayFrames(S().frames || 124);
+      let overlap = idx === 0 ? 0 : 1;
+      for (const a of args) {
+        if (/^(?:重叠\s*[:=]?\s*)?(尾帧|1帧)$/i.test(a)) overlap = 1;
+        else if (/^(?:重叠\s*[:=]?\s*)?(\d+)帧$/i.test(a) && /重叠/i.test(a)) {
+          const ov = +(/(\d+)/.exec(a)[1]);
+          overlap = [0, 1, 5, 22, 39].includes(ov) ? ov : 1;
+        } else if (/^(?:重叠\s*[:=]?\s*)?(无|不重叠|0帧)$/i.test(a)) overlap = 0;
+        else if (/^(\d+)\s*(?:帧|f)$/i.test(a)) frames = snapValidFrames(+(/(\d+)/.exec(a)[1]));
+        else if (/^(\d+(?:\.\d+)?)\s*(?:秒|s)?$/i.test(a)) frames = framesFor(parseFloat(/(\d+(?:\.\d+)?)/.exec(a)[1]));
+      }
+      if (idx === 0) overlap = 0;
+      cur = { n: idx + 1, index: idx, rawLen: m[0].length, frames, sec: frames / FPS, overlap, start: offset, lines: [m[2] || ''] };
+    } else {
+      if (cur) cur.lines.push(line);
+      else if (line.trim()) preText = true;
+    }
+    offset += line.length + 1;
+  }
+  pushCur();
+  if (segs.length && preText) errors.push('第 1 个 @接力(...) 前面还有多余文字，请放进对应段落里');
+  let netFrames = 0;
+  segs.forEach((sg, i) => {
+    if (!sg.prompt) errors.push(`长片接力第 ${sg.n} 段的提示词是空的`);
+    if (sg.frames > RELAY_MAXF) errors.push(`第 ${sg.n} 段时长 ${sg.sec.toFixed(1)} 秒超过上限，单段最长 10.1 秒（243 帧）`);
+    if (i > 0 && [5, 22, 39].includes(sg.overlap) && sg.frames <= sg.overlap) {
+      errors.push(`第 ${sg.n} 段总长 ${sg.frames} 帧必须大于重叠 ${sg.overlap} 帧`);
+    }
+    netFrames += i === 0 ? sg.frames : Math.max(1, sg.frames - sg.overlap);
+  });
+  return { segs, errors, netFrames };
+}
+
+function refreshRelayUi() {
+  if (MDM && tab === 'ref') return;
+  renderMdStrip();
+  const rl = parseRelayPrompt($('#prompt').value);
+  const b = $('#compBar [data-relayopen]');
+  if (b) {
+    b.classList.toggle('rl-on', rl.segs.length > 0);
+    b.innerHTML = `${ic('frames', 's')}长片接力${rl.segs.length ? ` (${rl.segs.length})` : ''}`;
+  }
+  const hasCard = !!$('#assets .rlcard');
+  if ((rl.segs.length > 0) !== hasCard) renderAssets();
+  else {
+    const rb = $('#assets [data-rlbadge]');
+    if (rb) {
+      rb.textContent = `已编排 ${rl.segs.length} 段接力`;
+      const sp = rb.nextElementSibling;
+      if (sp) sp.textContent = `净长约 ${(rl.netFrames / FPS).toFixed(1)} 秒 · 点一下继续添加`;
+    }
+  }
+  if (!$('#sheet').classList.contains('hidden')) renderInspector();
+}
+
+function relayClear() {
+  const ta = $('#prompt'), rl = parseRelayPrompt(ta.value);
+  if (!rl.segs.length) return;
+  ta.value = ta.value.replace(/^@接力\([^)\r\n]*\)\s*/gm, '').trim();
+  S().prompt = ta.value; save(); autoGrow(); renderComposerBar(); refreshRelayUi();
+  toast('已清除接力标记', 'info');
+}
+
+function relayClose() {
+  const el = $('#relayPop');
+  if (el) { el.remove(); removeEventListener('mousedown', relayOutside, true); removeEventListener('keydown', relayKey, true); }
+}
+function relayOutside(e) { if (!e.target.closest('#relayPop')) relayClose(); }
+function relayKey(e) { if (e.key === 'Escape') { e.stopPropagation(); relayClose(); } }
+
+function relayCard(anchor) {
+  if ($('#relayPop')) { relayClose(); return; }
+  lookClose();
+  if (!_relayPref.frames) _relayPref.frames = snapRelayFrames(S().frames || 124);
+  else _relayPref.frames = snapRelayFrames(_relayPref.frames);
+  const el = document.createElement('div'); el.id = 'relayPop'; el.className = 'lookpop relaypop';
+  document.body.appendChild(el);
+  let anchorRect = anchor.getBoundingClientRect();
+  const place = () => {
+    if (anchor && anchor.isConnected) {
+      const nr = anchor.getBoundingClientRect();
+      if (nr.width > 0 || nr.height > 0) anchorRect = nr;
+    }
+    const r = anchorRect, w = el.offsetWidth, h = el.offsetHeight;
+    el.style.left = clamp(r.left, 8, innerWidth - w - 8) + 'px';
+    el.style.top = Math.max(8, r.top - h - 10 > 8 ? r.top - h - 10 : Math.min(r.bottom + 10, innerHeight - h - 8)) + 'px';
+  };
+  let draftPrompt = '';
+  const tagChips = () => {
+    const out = [];
+    for (const g of refmodGroups()) out.push([g.tag, g.chipText]);
+    const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video|Audio)/.test(x));
+    for (const t of tk) out.push([`<${t}>`, `<${t}>`]);
+    return out;
+  };
+  const ovInfo = ov => (RELAY_OV.find(x => x[0] === ov) || RELAY_OV[0]);
+  const chips = tagChips();
+  el.innerHTML = `<div class="lk-h"><div class="rl-ic">${ic('frames')}</div><div><b id="rlTitle"></b><span id="rlSub"></span></div></div>
+    <div class="rl-sec"><div class="rl-lb"><span>这一段时长</span><span class="val" id="rlDurV"></span></div>
+      <input type="range" min="0" max="${RELAY_VALID.length - 1}" step="1" value="0" data-rr="dur"><div class="ticks num at">${[0.9, 3, 5, 7, 10.1].map(t => { const i = RELAY_VALID.reduce((b, v, k) => Math.abs(v - t * FPS) < Math.abs(RELAY_VALID[b] - t * FPS) ? k : b, 0); return `<span style="left:${i / (RELAY_VALID.length - 1) * 100}%">${t}s</span>`; }).join('')}</div>
+      <div class="lk-chips">${[39, 73, 124, 175, 243].map(vf => `<button data-rf="${vf}">${(vf / FPS).toFixed(1)}s</button>`).join('')}</div></div>
+    <div class="rl-sec"><div class="rl-lb"><span id="rlOvLab"></span><span class="val" id="rlOvV"></span></div>
+      <div class="lk-chips">${RELAY_OV.map(([v, lab, tip]) => `<button data-rov="${v}" title="${esc(tip)}">${lab}</button>`).join('')}</div>
+      <div class="rl-hint" id="rlOvHint"></div></div>
+    <div class="rl-sec"><div class="rl-lb"><span>这一段的提示词</span><span style="font-size:11px;color:var(--faint);font-weight:500">Ctrl+Enter 插入</span></div>
+      <textarea class="rl-ta" data-rr="prompt" placeholder="写这一段要拍什么动作、镜头或台词变化；写完点下方「插入这一段」，上方的输入框会实时同步。"></textarea>
+      ${chips.length ? `<div class="rl-tags">${chips.map(([t, l]) => `<button data-rins="${esc(t)}" title="插入 ${esc(t)}">${esc(l)}</button>`).join('')}</div>` : ''}</div>
+    <div class="lk-foot"><button class="gbtn" data-ra="clr">清空输入</button><span class="grow"></span><button class="gbtn" data-ra="close">关闭</button><button class="gbtn on" data-ra="ins">插入这一段</button></div>`;
+  const syncUi = (focus = false) => {
+    const curSegs = parseRelayPrompt($('#prompt').value).segs.length;
+    const isFirst = curSegs === 0;
+    const f = snapRelayFrames(_relayPref.frames), ov = _relayPref.overlap;
+    _relayPref.frames = f;
+    const fIdx = Math.max(0, RELAY_VALID.indexOf(f));
+    const netAdd = isFirst ? f : Math.max(0, f - ov);
+    const badOv = !isFirst && [5, 22, 39].includes(ov) && f <= ov;
+    $('#rlTitle', el).textContent = `长片接力 · 添加第 ${curSegs + 1} 段`;
+    $('#rlSub', el).textContent = isFirst
+      ? '固定单场景分段连续生成：第 1 段作起始段，从第 2 段起自动按重叠帧数承接上一段。'
+      : `当前已有 ${curSegs} 段；这一段将承接第 ${curSegs} 段的尾部（${ovInfo(ov)[1]}）。`;
+    $('#rlDurV', el).textContent = `${(f / FPS).toFixed(1)} 秒 · ${f} 帧${!isFirst && ov > 0 ? `（净增 ${netAdd} 帧）` : ''}`;
+    const rng = $('input[data-rr="dur"]', el);
+    if (rng) {
+      if (+rng.value !== fIdx) rng.value = fIdx;
+      rangeFill(rng);
+    }
+    $$('[data-rf]', el).forEach(b => b.classList.toggle('on', +b.dataset.rf === f));
+    $('#rlOvLab', el).textContent = `与上一段重叠${isFirst ? '（第 2 段起生效）' : ''}`;
+    $('#rlOvV', el).textContent = ovInfo(ov)[1];
+    $$('[data-rov]', el).forEach(b => b.classList.toggle('on', +b.dataset.rov === ov));
+    const hint = $('#rlOvHint', el);
+    hint.className = 'rl-hint' + (badOv || ([5, 22, 39].includes(ov) && !isNew()) ? ' warn' : '');
+    hint.textContent = badOv
+      ? `重叠 ${ov} 帧时，这一段总帧数必须大于 ${ov} 帧`
+      : ([5, 22, 39].includes(ov) && !isNew() ? '当前 tela 版本不支持遮罩接力，请改选「尾帧 (1帧)」或更新 tela' : ovInfo(ov)[2]);
+    const insBtn = $('[data-ra="ins"]', el);
+    if (insBtn) insBtn.disabled = badOv;
+    const ta = $('textarea[data-rr="prompt"]', el);
+    if (ta && ta.value !== draftPrompt) ta.value = draftPrompt;
+    if (focus && ta) ta.focus();
+  };
+  const doInsert = () => {
+    const curSegs = parseRelayPrompt($('#prompt').value).segs.length;
+    const isFirst = curSegs === 0;
+    const f = _relayPref.frames, ov = _relayPref.overlap;
+    const txt = (draftPrompt || '').trim();
+    if (!txt) { toast('先写这一段的提示词', 'err'); $('textarea[data-rr="prompt"]', el).focus(); return; }
+    if (!isFirst && [5, 22, 39].includes(ov) && f <= ov) { toast(`总帧数 (${f}) 必须大于重叠帧数 (${ov})`, 'err'); return; }
+    const ovStr = isFirst ? '' : (ov === 1 ? ', 重叠=尾帧' : ov === 0 ? ', 重叠=0帧' : `, 重叠=${ov}帧`);
+    const line = `@接力(${(f / FPS).toFixed(1)}s${ovStr}) ${txt}`;
+    const pta = $('#prompt');
+    const sep = pta.value.trim() ? (pta.value.endsWith('\n') ? '' : '\n') : '';
+    pta.value = (pta.value.trim() ? pta.value : '') + sep + line;
+    pta.scrollTop = pta.scrollHeight;
+    S().prompt = pta.value; save(); autoGrow(); renderComposerBar(); refreshRelayUi();
+    draftPrompt = '';
+    toast(`已插入第 ${curSegs + 1} 段（${(f / FPS).toFixed(1)}s），可继续添加下一段`, 'ok', 2800);
+    syncUi(true);
+  };
+  syncUi(true);
+  place();
+  el.addEventListener('input', e => {
+    if (e.target.dataset.rr === 'dur') {
+      _relayPref.frames = RELAY_VALID[+e.target.value] || 124;
+      syncUi(false);
+    } else if (e.target.dataset.rr === 'prompt') {
+      draftPrompt = e.target.value;
+    }
+  });
+  el.addEventListener('keydown', e => {
+    if (e.target.dataset.rr === 'prompt' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doInsert(); }
+  });
+  el.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b || b.disabled) return;
+    if (b.dataset.rf) { _relayPref.frames = +b.dataset.rf; return syncUi(false); }
+    if (b.dataset.rov !== undefined) {
+      _relayPref.overlap = +b.dataset.rov;
+      if ([5, 22, 39].includes(_relayPref.overlap) && _relayPref.frames <= _relayPref.overlap) {
+        _relayPref.frames = RELAY_VALID.find(v => v > _relayPref.overlap) || _relayPref.frames;
+      }
+      return syncUi(false);
+    }
+    if (b.dataset.rins) {
+      const ta = $('textarea[data-rr="prompt"]', el), a = ta.selectionStart ?? ta.value.length, c = ta.selectionEnd ?? a;
+      const t = b.dataset.rins;
+      ta.value = ta.value.slice(0, a) + t + ta.value.slice(c);
+      draftPrompt = ta.value;
+      ta.focus(); ta.selectionStart = ta.selectionEnd = a + t.length;
+      return;
+    }
+    if (b.dataset.ra === 'clr') { draftPrompt = ''; return syncUi(true); }
+    if (b.dataset.ra === 'close') return relayClose();
+    if (b.dataset.ra === 'ins') return doInsert();
+  });
+  setTimeout(() => { addEventListener('mousedown', relayOutside, true); addEventListener('keydown', relayKey, true); }, 0);
+}
+
+function renderRelayStrip(el) {
+  const rl = !TABS[tab].image ? parseRelayPrompt($('#prompt').value) : { segs: [], errors: [], netFrames: 0 };
+  const show = rl.segs.length > 0;
+  el.classList.toggle('hidden', !show);
+  if (!show) { el.innerHTML = ''; return; }
+  const cid = RL.cid, same = j => j && j.relay && j.relay.id === cid;
+  const stateOf = n => {
+    if (!cid) return '';
+    if (same(STATUS.current) && STATUS.current.relay.n === n) return 'run';
+    if ((STATUS.queue || []).some(q => same(q) && q.relay.n === n)) return 'wait';
+    const h = HIST.find(x => same(x) && x.relay.n === n);
+    return h ? (h.status === 'done' ? 'done' : 'fail') : '';
+  };
+  const ovTxt = (sg, i) => i === 0 ? '起始段' : sg.overlap === 0 ? '不重叠' : sg.overlap === 1 ? '接尾帧' : `重叠${sg.overlap}帧`;
+  el.innerHTML = `<div class="mds-h">${ic('frames', 's')}<b>长片接力</b>
+      <span class="mds-t">共 ${rl.segs.length} 段 · 净长约 ${(rl.netFrames / FPS).toFixed(1)} 秒（${rl.netFrames} 帧），点「生成」后按顺序逐段承接并生成</span><span class="grow"></span>
+      ${rl.segs.length > 1 ? `<label class="mds-m" title="全部跑完后，自动去掉重叠前缀帧拼成一段完整视频"><input type="checkbox" id="rlMerge" ${RL.merge ? 'checked' : ''}>跑完去重叠合并</label>` : ''}
+      <button class="link" data-relayadd="1" title="继续往后加一段">+ 添加段落</button>
+      <button class="link" data-relayx="1" title="去掉 @接力 标记，恢复成普通提示词">清除接力</button></div>
+    <div class="mds-l">${rl.segs.map((sg, i) => {
+      const stt = stateOf(sg.n), pv = sg.prompt.replace(/\s+/g, ' ').slice(0, 26);
+      const bad = !sg.prompt || (i > 0 && [5, 22, 39].includes(sg.overlap) && sg.frames <= sg.overlap);
+      return `<div class="mdc ${bad ? 'bad' : ''} ${stt ? 's-' + stt : ''}" data-rls="${sg.start}" data-rll="${sg.rawLen}" title="${esc(sg.prompt || '点击在提示词里编辑这一段')}">
+        <b>第 ${sg.n} 段</b>${stt ? `<em class="mds-s">${{ run: '生成中', wait: '排队中', done: '已完成', fail: '没跑成' }[stt]}</em>` : ''}<span class="num">${sg.sec.toFixed(1)}s · ${sg.frames}帧</span><i>${ovTxt(sg, i)}</i>${pv ? `<span>${esc(pv)}${sg.prompt.length > 26 ? '…' : ''}</span>` : ''}</div>`;
+    }).join('')}</div>
+    ${rl.errors.length ? `<div class="hint warn">${rl.errors.map(esc).join('；')}</div>` : ''}`;
+}
+
+async function runRelay(rl) {
+  if (rl.errors.length) return toast(rl.errors[0], 'err', 5000);
+  if (rl.segs.some((sg, i) => i > 0 && [5, 22, 39].includes(sg.overlap)) && !isNew()) {
+    return toast('当前 tela 版本不支持 5/22/39 帧遮罩接力，请改选「尾帧 (1帧)」或更新 tela', 'err', 6000);
+  }
+  const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
+  if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。换一个带 pruned 的。`, 'err', 7000);
+  const mine = RL.cid && [STATUS.current, ...(STATUS.queue || [])].filter(j => j && j.relay && j.relay.id === RL.cid).length;
+  if (mine && !(await askBox('这次长片接力还有段落没跑完', { sub: `还有 ${mine} 段在生成或排队。再点一次会把全部 ${rl.segs.length} 段重新排一遍。`, ok: '再排一遍', cancel: '不排了' }))) return;
+  const cid = Math.random().toString(16).slice(2, 10) + Date.now().toString(16), jobs = [];
+  try {
+    rl.segs.forEach((sg, k) => {
+      const [job] = buildJobs({ relay: true, prompt: sg.prompt, frames: sg.frames });
+      job.relay = { id: cid, index: k, total: rl.segs.length, n: sg.n, overlap: k === 0 ? 0 : sg.overlap, merge: !!(RL.merge && rl.segs.length > 1), last: k === rl.segs.length - 1 };
+      jobs.push(job);
+    });
+  } catch (e) { return toast(e.message, 'err', 5000); }
+  armSound();
+  if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  let ok = 0; for (const j of jobs) if (await enqueue(j)) ok++;
+  if (ok) { RL.cid = cid; RL.sig = ''; }
+  if (ok) toast(`长片接力：${ok} 段已加入队列` + (RL.merge && ok > 1 ? '，跑完后自动去重叠拼接' : ''), 'info', 4500);
+  poll();
+}
+
 function renderMdStrip() {
   const el = $('#mdStrip'); if (!el) return;
   const show = !!MDM && tab === 'ref';
-  el.classList.toggle('hidden', !show); if (!show) { el.innerHTML = ''; return; }
+  if (!show) return renderRelayStrip(el);
+  el.classList.remove('hidden');
   const md = MDM.md, plans = planShotMd(md), tm = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
   const n = plans.filter((p, i) => MDM.on[i] && !p.bad).length;
   const cid = MDM.cid, same = j => j && j.chain && j.chain.id === cid;
@@ -2652,7 +2963,15 @@ async function runShotMd() {
   poll();
 }
 document.addEventListener('click', e => {
-  const el = e.target.closest('#mdStrip'); if (!el || !MDM) return;
+  const el = e.target.closest('#mdStrip'); if (!el) return;
+  if (!MDM) {
+    if (e.target.id === 'rlMerge') { RL.merge = e.target.checked; return; }
+    if (e.target.closest('[data-relayadd]')) { e.stopPropagation(); return relayCard(e.target.closest('[data-relayadd]')); }
+    if (e.target.closest('[data-relayx]')) { e.stopPropagation(); return relayClear(); }
+    const rc = e.target.closest('[data-rls]');
+    if (rc) { const ta = $('#prompt'), s = +rc.dataset.rls, l = +rc.dataset.rll || 0; ta.focus(); ta.setSelectionRange(s, s + l); }
+    return;
+  }
   const k = e.target.closest('[data-mdk]');
   if (k) { MDM.on[+k.dataset.mdk] = k.checked; return renderMdStrip(); }
   const all = e.target.closest('[data-mdall]');

@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1507,6 +1508,7 @@ def blur_ref(video, setting, jid):
 # ---------------------------------------------------------------- 分镜 md：原片直出、合并
 
 CHAINS = {}          # 一次分镜 md 的各块成片：{chain_id: {块序号: 成片路径}}
+RELAYS = {}          # 一次长片接力的各段成片：{relay_id: {段序号: {"out", "width", "height", "overlap"}}}
 
 
 def merge_videos(files, out):
@@ -1586,6 +1588,189 @@ def chain_done(job):
         HISTORY.insert(0, rec)
     save_history()
     log(f"分镜 md：已合并成 {out.name}")
+
+
+def _extract_last_frame_png(prev_out, jid):
+    """提取上一段成片的最后一帧 PNG，用于『尾帧(1帧)』接力。"""
+    out = CACHE / f"relay_last_{jid[:8]}.png"
+    out.unlink(missing_ok=True)
+    r = run(["ffmpeg", "-y", "-v", "error", "-sseof", "-1", "-i", str(prev_out),
+             "-vf", "reverse,trim=end_frame=1", "-frames:v", "1", str(out)], timeout=60)
+    if not out.exists() or out.stat().st_size == 0:
+        r = run(["ffmpeg", "-y", "-v", "error", "-i", str(prev_out),
+                 "-vf", "reverse,trim=end_frame=1", "-frames:v", "1", str(out)], timeout=120)
+    if not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError(f"长片接力提取尾帧失败：{r.stderr.decode('utf-8', 'replace')[-200:]}")
+    return out
+
+
+def _build_relay_canvas_and_mask(prev_out, w, h, overlap, full_frames, jid):
+    """取上一段最后 overlap 帧作为底片前缀并生成遮罩（0..overlap-1 黑=保留，后续白=重画）。"""
+    w = max(64, int(w) - int(w) % 2)
+    h = max(64, int(h) - int(h) % 2)
+    canvas = CACHE / f"relay_canvas_{jid[:8]}.mp4"
+    mask = CACHE / f"relay_mask_{jid[:8]}.mp4"
+    canvas.unlink(missing_ok=True)
+    mask.unlink(missing_ok=True)
+    pad_dur = max(1.0, (full_frames + 12) / 24.0)
+    fc_canvas = (
+        f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        f"reverse,trim=start_frame=0:end_frame={overlap},reverse,setpts=PTS-STARTPTS,"
+        f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
+        f"trim=end_frame={full_frames},setpts=PTS-STARTPTS[v]"
+    )
+    r1 = run(["ffmpeg", "-y", "-v", "error", "-i", str(prev_out), "-filter_complex", fc_canvas,
+              "-map", "[v]", "-r", "24", "-c:v", "libx264", "-crf", "8", "-preset", "veryfast",
+              "-pix_fmt", "yuv420p", str(canvas)], timeout=300)
+    if not canvas.exists() or canvas.stat().st_size == 0:
+        raise RuntimeError(f"长片接力生成底片失败：{r1.stderr.decode('utf-8', 'replace')[-200:]}")
+    b_dur = (overlap + 4) / 24.0
+    w_frames = max(1, full_frames - overlap)
+    w_dur = (w_frames + 4) / 24.0
+    fc_mask = (
+        f"color=c=black:s={w}x{h}:r=24:d={b_dur:.3f},trim=end_frame={overlap},setpts=PTS-STARTPTS[b];"
+        f"color=c=white:s={w}x{h}:r=24:d={w_dur:.3f},trim=end_frame={w_frames},setpts=PTS-STARTPTS[w];"
+        f"[b][w]concat=n=2:v=1:a=0,trim=end_frame={full_frames},setpts=PTS-STARTPTS[m]"
+    )
+    r2 = run(["ffmpeg", "-y", "-v", "error", "-filter_complex", fc_mask,
+              "-map", "[m]", "-r", "24", "-c:v", "libx264", "-crf", "8", "-preset", "veryfast",
+              "-pix_fmt", "yuv420p", str(mask)], timeout=300)
+    if not mask.exists() or mask.stat().st_size == 0:
+        canvas.unlink(missing_ok=True)
+        raise RuntimeError(f"长片接力生成遮罩失败：{r2.stderr.decode('utf-8', 'replace')[-200:]}")
+    return canvas, mask
+
+
+def _prepare_relay_segment(job, req):
+    """长片接力单段预处理：第一段保留常规输入；后续段按重叠帧数接上一段成片。"""
+    rl = job.get("relay")
+    if not isinstance(rl, dict) or not rl.get("id"):
+        return
+    cid = str(rl["id"])
+    idx = int(rl.get("index") or 0)
+    overlap = int(rl.get("overlap") or 0)
+    if idx == 0:
+        overlap = 0
+    elif overlap not in (0, 1, 5, 22, 39):
+        overlap = 1
+    rl["overlap"] = overlap
+    if not rl.get("last"):
+        req.pop("last_frame", None)
+    if idx == 0 or overlap == 0:
+        return
+    prev = (RELAYS.get(cid) or {}).get(idx - 1)
+    if not prev or not prev.get("out") or not Path(prev["out"]).is_file():
+        raise RuntimeError(f"长片接力：第 {idx} 段未完成或已取消，无法接力第 {idx + 1} 段")
+    if overlap in (5, 22, 39) and not tela_caps()["new"]:
+        raise RuntimeError("当前 tela 版本不支持重叠帧遮罩（canvas/mask），请改用「尾帧(1帧)」接力或更新 tela")
+    pw, ph = int(prev.get("width") or 0), int(prev.get("height") or 0)
+    if pw and ph:
+        req["size"] = f"{pw}x{ph}"
+    else:
+        m = probe(prev["out"])
+        pw, ph = int(m.get("width") or 832), int(m.get("height") or 480)
+        req["size"] = f"{pw}x{ph}"
+    temps = job.setdefault("_relay_temps", [])
+    total = rl.get("total") or "?"
+    if overlap == 1:
+        job["stage"] = "提取尾帧"
+        last_png = _extract_last_frame_png(prev["out"], job["id"])
+        temps.append(last_png)
+        req["first_frame"] = str(last_png)
+        log(f"长片接力 第 {idx + 1}/{total} 段：提取上一段尾帧作为首帧")
+        return
+    req.pop("first_frame", None)
+    full_frames = int(req.get("frames") or 73)
+    if full_frames <= overlap:
+        k = (overlap - 5) // 17 + 1
+        full_frames = 5 + 17 * k
+        req["frames"] = full_frames
+    job["stage"] = "准备接力遮罩"
+    canvas_mp4, mask_mp4 = _build_relay_canvas_and_mask(prev["out"], pw, ph, overlap, full_frames, job["id"])
+    temps.extend([canvas_mp4, mask_mp4])
+    opts = [o for o in (req.get("options") or []) if not re.match(r"(canvas|mask|denoise|facefix)=", str(o))]
+    opts += [f"canvas={ascii_path(canvas_mp4)}", f"mask={ascii_path(mask_mp4)}"]
+    req["options"] = opts
+    log(f"长片接力 第 {idx + 1}/{total} 段：保留上一段最后 {overlap} 帧，续生 {full_frames - overlap} 新帧")
+
+
+def _merge_relay_videos(entries, out):
+    """按长片接力顺序拼接各段，自动裁掉第 2 段起与前段重叠的前缀帧。"""
+    metas = [probe(e["out"]) for e in entries]
+    w, h = int(metas[0].get("width") or 0), int(metas[0].get("height") or 0)
+    if not w or not h:
+        raise RuntimeError("读不到第一段的尺寸")
+    w, h = w - w % 2, h - h % 2
+    audio = all(m.get("audio") for m in metas)
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for e in entries:
+        cmd += ["-i", str(e["out"])]
+    fc = ""
+    for i, e in enumerate(entries):
+        skip = int(e.get("overlap") or 0) if i > 0 else 0
+        v_trim = f",trim=start_frame={skip},setpts=PTS-STARTPTS" if skip > 0 else ",setpts=PTS-STARTPTS"
+        fc += f"[{i}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1{v_trim}[v{i}];"
+        if audio:
+            a_trim = f"atrim=start={skip / 24.0:.6f},asetpts=PTS-STARTPTS," if skip > 0 else ""
+            fc += f"[{i}:a]{a_trim}aresample=48000,aformat=channel_layouts=stereo[a{i}];"
+    fc += "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(len(entries)))
+    fc += f"concat=n={len(entries)}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
+    cmd += ["-filter_complex", fc, "-map", "[v]"] + (["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] if audio else [])
+    cmd += ["-c:v", "libx264", "-crf", str(out_crf()), "-preset", "medium", "-pix_fmt", "yuv420p", str(out)]
+    r = run(cmd, timeout=3600)
+    if not Path(out).exists():
+        raise RuntimeError(r.stderr.decode("utf-8", "replace")[-200:])
+    return str(out)
+
+
+def relay_done(job):
+    """长片接力单段结束：记录成片供下一段接力；最后一段完成且勾选合并时裁剪重叠帧拼接。"""
+    for p in job.pop("_relay_temps", []) or []:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except Exception:
+            pass
+    rl = job.get("relay") or {}
+    cid = rl.get("id")
+    if not cid:
+        return
+    outs = RELAYS.setdefault(cid, {})
+    if job.get("status") == "done" and job.get("out") and Path(job["out"]).is_file():
+        m = job.get("out_meta") or probe(job["out"])
+        outs[int(rl.get("index") or 0)] = {
+            "out": job["out"],
+            "width": int(m.get("width") or 0),
+            "height": int(m.get("height") or 0),
+            "overlap": int(rl.get("overlap") or 0),
+        }
+    if not rl.get("last"):
+        return
+    RELAYS.pop(cid, None)
+    total = int(rl.get("total") or 0)
+    if not rl.get("merge") or job.get("cancel") or len(outs) < 2:
+        return
+    entries = [outs[i] for i in sorted(outs)]
+    if len(entries) < total:
+        log(f"长片接力：{total} 段里有 {total - len(entries)} 段没有成片，合并结果会跳过这些段")
+    t0 = time.time()
+    out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{cid[:6]}_relay.mp4"
+    try:
+        log(f"长片接力：去重叠拼接 {len(entries)} 段…")
+        _merge_relay_videos(entries, out)
+    except Exception as e:
+        log(f"长片接力：合并失败：{e}")
+        return
+    meta = probe(out)
+    rec = {"id": uuid.uuid4().hex, "tab": job["tab"], "status": "done", "error": None, "form": job.get("form"), "profile": job.get("profile"),
+           "request": {"prompt": f"长片接力合并 · {len(entries)} 段", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
+           "trim": None, "cut": None, "expand": False, "prompt_sent": None, "request_sent": None,
+           "out": str(out), "out_meta": meta, "poster": make_poster(out, "video"), "result": None, "merged": True,
+           "created_at": t0, "started_at": t0, "render_started": t0, "finished_at": time.time(), "star": False}
+    with HIST_LOCK:
+        HISTORY.insert(0, rec)
+    save_history()
+    log(f"长片接力：已拼接成 {out.name}")
 
 
 # ---------------------------------------------------------------- 提示词补齐（固定规则，不调用大模型）
@@ -2125,6 +2310,7 @@ def run_job(job):
             if not any(str(o).split("=", 1)[0] == "refmod-present" for o in opts_now):
                 opts_now.append("refmod-present=auto")
             req["options"] = opts_now
+    _prepare_relay_segment(job, req)
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -2341,7 +2527,7 @@ def worker():
         with QUEUE_LOCK:
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
-                                       "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
+                                       "request_sent", "out", "out_meta", "poster", "result", "chain", "relay", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at", "fix_of",
                                        "inpaint", "refmods", "autofix")}
         rec["star"] = False
@@ -2361,6 +2547,10 @@ def worker():
             chain_done(job)
         except Exception as e:
             log(f"分镜 md 收尾出错：{e}")
+        try:
+            relay_done(job)
+        except Exception as e:
+            log(f"长片接力收尾出错：{e}")
 
 
 threading.Thread(target=worker, daemon=True).start()
@@ -2378,7 +2568,7 @@ def job_brief(job):
         "prompt": req.get("prompt", "")[:120], "frames": req.get("frames"), "size": req.get("size"),
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
-        "thumb": job.get("thumb"), "chain": job.get("chain"),
+        "thumb": job.get("thumb"), "chain": job.get("chain"), "relay": job.get("relay"),
     }
 
 
@@ -2449,7 +2639,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         if p.parent == STATIC or STATIC in p.parents:
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-store")
         if download:
             self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(p.name))
         if code == 206:
@@ -2755,7 +2945,8 @@ class Handler(BaseHTTPRequestHandler):
         job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
                "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
-               "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None, "copy": bool(body.get("copy")),
+               "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None,
+               "relay": body.get("relay") if isinstance(body.get("relay"), dict) else None, "copy": bool(body.get("copy")),
                "inpaint": body.get("inpaint") if isinstance(body.get("inpaint"), dict) else None,
                "autofix": bool(body.get("autofix")),
                "refmods": [x for x in (body.get("refmods") or []) if isinstance(x, dict) and x.get("name")][:8],
@@ -2982,10 +3173,20 @@ class Handler(BaseHTTPRequestHandler):
 UPDATER = updater.Updater()
 
 
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """Windows 下启用 SO_EXCLUSIVEADDRUSE，防止新实例叠绑在旧进程同一端口上。"""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def main():
     port = int(SETTINGS["webui_port"])
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        srv = ExclusiveHTTPServer(("127.0.0.1", port), Handler)
     except OSError:
         print(f"端口 {port} 被占用：H3-tela Studio 可能已经开着，直接打开 http://127.0.0.1:{port}")
         import webbrowser

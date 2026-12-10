@@ -42,10 +42,12 @@ INDEX_FILE = DATA / "inputs.json"
 NOFLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 # 完整包自带 ffmpeg 时放在 ffmpeg 文件夹里；没有就用系统里装的
-os.environ["PATH"] = os.pathsep.join([str(TELA_HOME / "ffmpeg"), str(TELA_HOME / "bin"), os.environ.get("PATH", "")])
+os.environ["PATH"] = os.pathsep.join([str(TELA_HOME / "ffmpeg"), str(TELA_HOME / "tela" / "bin"), str(TELA_HOME / "bin"), os.environ.get("PATH", "")])
 
 OWN_MODELS = TELA_HOME / "models"                 # 项目自带的模型目录：H3-tela/models（结构同 ComfyUI 的 models）
-OWN_TELA = TELA_HOME / "bin" / "tela.exe"
+OWN_TELA = (TELA_HOME / "bin" / "tela.exe") if (TELA_HOME / "bin" / "tela.exe").exists() else (
+    (TELA_HOME / "tela" / "bin" / "tela.exe") if (TELA_HOME / "tela" / "bin" / "tela.exe").exists() else (TELA_HOME / "bin" / "tela.exe")
+)
 
 DEFAULT_SETTINGS = {
     "tela_exe": "",       # 留空 = 项目自带的 bin/tela.exe
@@ -585,14 +587,18 @@ _TELA_CAPS = {}
 
 def tela_caps():
     """这份 tela 会什么。直接看程序文件里有没有对应的文字，所以新旧引擎都能判断：
-    legacy_flag  新版默认关掉了 POST /render，要加 --allow-legacy-render 才能用（旧版没有这个参数，加了反而报错）
-    multi_audio  能不能一次放多段音频参考（<Audio 1..N>）"""
+    legacy_flag        新版默认关掉了 POST /render，要加 --allow-legacy-render 才能用
+    multi_audio        能不能一次放多段音频参考（<Audio 1..N>）
+    async_preview      支持 /v1/videos 实时进度、分步预览 PNG 和无重启取消
+    refmod_present     支持 --refmod-present 让 RefMod 进入 Qwen3-VL 多模态 <Picture/Video/Audio n> 序列
+    allow_local_paths  支持 --allow-local-paths 在 /v1/videos 中直接传本地路径与 out 路径"""
     exe = Path(tela_exe())
     try:
         st = exe.stat()
         key = (str(exe), st.st_mtime, st.st_size)
     except OSError:
-        return {"legacy_flag": False, "multi_audio": False, "new": False}
+        return {"legacy_flag": False, "multi_audio": False, "new": False,
+                "async_preview": False, "refmod_present": False, "allow_local_paths": False}
     if key not in _TELA_CAPS:
         blob = b""
         for n in (exe.name, "tela.dll", "h3.dll"):
@@ -601,8 +607,14 @@ def tela_caps():
             except OSError:
                 pass
         _TELA_CAPS.clear()
-        _TELA_CAPS[key] = {"legacy_flag": b"allow-legacy-render" in blob, "multi_audio": b"multiple voice refs" in blob,
-                           "new": b"allow-legacy-render" in blob}   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+        _TELA_CAPS[key] = {
+            "legacy_flag": b"allow-legacy-render" in blob,
+            "multi_audio": b"multiple voice refs" in blob,
+            "new": b"allow-legacy-render" in blob,   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+            "async_preview": b"/preview" in blob and b"/cancel" in blob,
+            "refmod_present": b"refmod-present" in blob,
+            "allow_local_paths": b"allow-local-paths" in blob,
+        }
     return _TELA_CAPS[key]
 
 
@@ -908,11 +920,62 @@ def refmod_dir():
     return models_dir() / "refmods"
 
 
+def _infer_refmod_tensor_kind(hdr, key, fallback="image"):
+    info = hdr.get(key) if isinstance(hdr, dict) else None
+    shape = info.get("shape") if isinstance(info, dict) else None
+    if isinstance(shape, list):
+        if len(shape) == 4:
+            return "audio"
+        if len(shape) == 5:
+            return "image" if shape[2] == 1 else "video"
+    return fallback
+
+
+def _parse_refmod_info(f: Path):
+    kb = round(f.stat().st_size / 1024)
+    hdr = st_header(f) or {}
+    raw_meta = (hdr.get("__metadata__") or {}).get("refmod_meta")
+    meta = {}
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            meta = json.loads(raw_meta)
+        except Exception:
+            meta = {}
+    elif isinstance(raw_meta, dict):
+        meta = raw_meta
+    kind = str(meta.get("kind") or "")
+    desc = str(meta.get("description") or "")
+    ctype = str(meta.get("concept_type") or "")
+    members = []
+    if kind == "bundle" and isinstance(meta.get("members"), list):
+        for i, m in enumerate(meta["members"]):
+            if not isinstance(m, dict):
+                continue
+            mk = str(m.get("kind") or "")
+            if mk not in ("image", "video", "audio"):
+                mk = _infer_refmod_tensor_kind(hdr, f"ref_{i}")
+            members.append({
+                "kind": mk,
+                "name": str(m.get("name") or f"ref_{i}"),
+                "concept_type": str(m.get("concept_type") or ""),
+            })
+    else:
+        mk = kind if kind in ("image", "video", "audio") else _infer_refmod_tensor_kind(hdr, "latent")
+        kind = mk
+        members.append({
+            "kind": mk,
+            "name": str(meta.get("name") or f.stem),
+            "concept_type": ctype,
+        })
+    return {"name": f.stem, "kb": kb, "kind": kind or "image", "description": desc,
+            "concept_type": ctype, "members": members}
+
+
 def list_refmods():
     d = refmod_dir()
     if not d.is_dir():
         return []
-    return [{"name": f.stem, "kb": round(f.stat().st_size / 1024)} for f in sorted(d.glob("*.safetensors"), key=lambda x: x.name.lower())]
+    return [_parse_refmod_info(f) for f in sorted(d.glob("*.safetensors"), key=lambda x: x.name.lower())]
 
 
 def build_refmod(name, refs, size="1.0mp", concept="", description=""):
@@ -943,7 +1006,7 @@ def build_refmod(name, refs, size="1.0mp", concept="", description=""):
         tail = ((r.stderr or b"") + (r.stdout or b"")).decode("utf-8", "replace").strip().splitlines()[-3:]
         raise RuntimeError("RefMod 没做成：" + (" / ".join(tail) or f"tela 退出码 {r.returncode}"))
     log(f"RefMod 已保存：{out.name}（{round(out.stat().st_size / 1024)} KB）")
-    return {"name": name, "kb": round(out.stat().st_size / 1024)}
+    return _parse_refmod_info(out)
 
 
 FIX_PROMPT = "脸部清晰自然：眼睛有神，嘴唇、牙齿和皮肤纹理细腻真实，五官、脸型和发际线{who}，表情、口型和视线保持原样不变，真实画质。"
@@ -1247,6 +1310,8 @@ class TelaServe:
                 cmd += ["--preload-codecs", SETTINGS["preload_codecs"]]
             if tela_caps()["legacy_flag"]:
                 cmd += ["--allow-legacy-render"]                # 新版 tela 默认不开 /render
+            if tela_caps()["allow_local_paths"]:
+                cmd += ["--allow-local-paths"]                  # 异步 /v1/videos 允许传本地素材路径与输出路径
             if tela_caps()["new"]:
                 if re.fullmatch(r"\d{2,3}", self.opts[4]):
                     cmd += ["--gpu-limit", self.opts[4]]
@@ -1321,18 +1386,51 @@ class TelaServe:
             return {}
 
     def post(self, path, obj, timeout=None):
-        data = json.dumps(tela_paths(obj), ensure_ascii=False).encode("utf-8")
+        _, res = self.post_status(path, obj, timeout=timeout)
+        return res
+
+    def post_status(self, path, obj=None, timeout=None):
+        data = json.dumps(tela_paths(obj) if obj is not None else {}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(TELA_URL + path, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Content-Length": str(len(data))})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8"))
+                raw = r.read().decode("utf-8", "replace")
+                return r.status, (json.loads(raw) if raw.strip() else {})
         except urllib.error.HTTPError as e:
             try:
-                return json.loads(e.read().decode("utf-8"))
+                raw = e.read().decode("utf-8", "replace")
+                return e.code, (json.loads(raw) if raw.strip() else {"ok": False, "error": f"HTTP {e.code}"})
             except Exception:
-                return {"ok": False, "error": f"HTTP {e.code}"}
+                return e.code, {"ok": False, "error": f"HTTP {e.code}"}
+        except Exception as e:
+            return 0, {"ok": False, "error": str(e)}
+
+    def get_json(self, path, timeout=10):
+        req = urllib.request.Request(TELA_URL + path, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8", "replace"))
+            except Exception:
+                return e.code, {"ok": False, "error": f"HTTP {e.code}"}
+        except Exception as e:
+            return 0, {"ok": False, "error": str(e)}
+
+    def get_bytes(self, path, timeout=10):
+        req = urllib.request.Request(TELA_URL + path, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                hdrs = {k.lower(): v for k, v in r.headers.items()}
+                return r.status, hdrs, r.read()
+        except urllib.error.HTTPError as e:
+            hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+            return e.code, hdrs, b""
+        except Exception:
+            return 0, {}, b""
 
 
 TELA = TelaServe()
@@ -1508,30 +1606,32 @@ REPLACE_NEG_ZH = "参考视频里原来的表演者，没有变化的脸，没�
 REPLACE_MARK = "<Subject 1>：<Picture 1> 里的人物"      # 中文人物替换模板的开头，用来认出“这是自动补齐的人物替换”
 
 
-def replace_template_zh(text, extra_tags, audio, look="", scene_pic=None, env=""):
+def replace_template_zh(text, extra_tags, audio, look="", scene_pic=None, env="", lead_pic=1):
     """人物替换的中文通用六段式。正文用中文；段名、<Picture n> 这类标签和 fully_preserved 这类关键字保持英文（H3 认的是这些）。"""
     forced = audio == "forced"
     lk = f"（{look}）" if look else ""
     more = f"{extra_tags} 是同一个人的其他角度和远近，脸部细节以其中最清楚的那张脸为准。" if extra_tags else ""
     snd = "声音来自 <Audio 1>。" if forced else ""
     lip = "表情和对口型的说话" if audio != "none" else "和表情"
+    lp = f"<Picture {lead_pic}>"
+    lead_mark = f"<Subject 1>：{lp} 里的人物"
     # 环境：scene_pic = 当场景图用的那张 <Picture n>；env = 环境页里填的文字。两样都没有就保留 <Video 1> 的背景
     ev = f"（{env}）" if env else ""
     new_bg = bool(scene_pic or env)
     sp = f"<Picture {scene_pic}>" if scene_pic else ""
     where = " <Subject 2> 的场景里" if scene_pic else f"新的场景里{ev}" if env else "<Video 1> 的同一个地点"
     L = ["subject_definitions:",
-         f"{REPLACE_MARK}{lk}，和 <Video 1> 里原来的表演者不是同一个人。脸、脸型、眼睛、眉毛、鼻子、嘴唇、肤色、发型、头发长度，"
-         f"以及 <Picture 1> 里身上穿戴的一切都按 <Picture 1>，服装的款式和颜色完全一致。{more}"]
+         f"{lead_mark}{lk}，和 <Video 1> 里原来的表演者不是同一个人。脸、脸型、眼睛、眉毛、鼻子、嘴唇、肤色、发型、头发长度，"
+         f"以及 {lp} 里身上穿戴的一切都按 {lp}，服装的款式和颜色完全一致。{more}"]
     if scene_pic:
         L.append(f"<Subject 2>：{sp} 里的场景{ev}，地点、布局、主要物件、材质、光线方向和颜色都按 {sp}。")
     L += ["",
           "summary:",
           f"[reference generation] 一段新的视频：<Subject 1> 在{where}，做 <Video 1> 里表演者做的事。"
-          f"<Video 1> 里原来的表演者不出现，画面里只有 <Subject 1>，脸、头发、配饰和服装都是 <Picture 1> 的样子。{snd}",
+          f"<Video 1> 里原来的表演者不出现，画面里只有 <Subject 1>，脸、头发、配饰和服装都是 {lp} 的样子。{snd}",
           "",
           "retention_analysis:",
-          "<Subject 1> (throughout [Shot 1]): 脸、身份、发型、配饰、服装 fully_preserved from <Picture 1>."]
+          f"<Subject 1> (throughout [Shot 1]): 脸、身份、发型、配饰、服装 fully_preserved from {lp}."]
     if scene_pic:
         L.append(f"<Subject 2> (throughout [Shot 1]): 场景的地点、布局、物件、材质、光线和颜色 fully_preserved from {sp}.")
     L.append("<Video 1> (throughout [Shot 1]): 只有身体动作、手势、转头、表情节奏、镜头取景和手里的道具 attribute_transfer from <Video 1>；原表演者的脸、发型、配饰、服装和 <Video 1> 原来的背景都不保留。"
@@ -1541,9 +1641,9 @@ def replace_template_zh(text, extra_tags, audio, look="", scene_pic=None, env=""
         L.append("<Audio 1> (throughout [Shot 1]): 语音和节奏 fully_copy from <Audio 1>.")
     L += ["",
           "detailed_description:",
-          f"[Shot 1] 真人实拍镜头，取景和镜头运动与 <Video 1> 相同。画面里唯一的人物是 <Subject 1>{lk}，每一帧都和 <Picture 1> 一模一样："
-          "同样的脸和脸型，同样的发型和头发长度，穿戴着 <Picture 1> 里的全部服饰。"
-          "<Subject 1> 从第一帧到最后一帧都穿着和 <Picture 1> 同款同色的服装，身上的配饰和 <Picture 1> 里的一样，不多也不少。"
+          f"[Shot 1] 真人实拍镜头，取景和镜头运动与 <Video 1> 相同。画面里唯一的人物是 <Subject 1>{lk}，每一帧都和 {lp} 一模一样："
+          f"同样的脸和脸型，同样的发型和头发长度，穿戴着 {lp} 里的全部服饰。"
+          f"<Subject 1> 从第一帧到最后一帧都穿着和 {lp} 同款同色的服装，身上的配饰和 {lp} 里的一样，不多也不少。"
           "<Video 1> 里表演者的脸、发型、配饰和衣服被完全替换，任何一帧都看不到。"
           f"<Subject 1> 做出和 <Video 1> 里表演者相同的手势、姿态变化、{lip}，拿着同样的道具。"
           + ((f"背景是 <Subject 2>：{sp} 里的地点、布局和物件{ev}。" if scene_pic else f"背景换成新的场景：{env}。")
@@ -1590,27 +1690,28 @@ def env_zh(look):
     return "，".join(x for x in (place, time_, weather, light, mood, other) if x)
 
 
-def replace_template(text, extra_tags, audio, scene_pic=None, env=""):
+def replace_template(text, extra_tags, audio, scene_pic=None, env="", lead_pic=1):
     forced = audio == "forced"
     more = (f" {extra_tags} show the same person from other angles and distances; take the facial details from the clearest face among them."
             if extra_tags else "")
     snd = " Soundtrack from <Audio 1>." if forced else ""
     lip = "expressions, and lip-synced speech" if audio != "none" else "and expressions"
+    lp = f"<Picture {lead_pic}>"
     L = ["subject_definitions:",
-         "<Subject 1>: The person shown in <Picture 1>, a different person from the performer in <Video 1>, keeping the exact face, face shape, eyes, eyebrows, nose, lips, skin tone, hairstyle, hair length, and everything worn in <Picture 1>, with the outfit in its exact color." + more,
+         f"<Subject 1>: The person shown in {lp}, a different person from the performer in <Video 1>, keeping the exact face, face shape, eyes, eyebrows, nose, lips, skin tone, hairstyle, hair length, and everything worn in {lp}, with the outfit in its exact color." + more,
          "",
          "summary:",
-         "[reference generation] A new video of <Subject 1> " + (f"in the scene shown in <Picture {scene_pic}>" if scene_pic else f"in a new setting ({env})" if env else "in the same place as <Video 1>") + ", doing what the performer in <Video 1> does. The performer of <Video 1> does not appear; only <Subject 1> appears, with the face, hair, accessories, and outfit of <Picture 1>." + snd,
+         "[reference generation] A new video of <Subject 1> " + (f"in the scene shown in <Picture {scene_pic}>" if scene_pic else f"in a new setting ({env})" if env else "in the same place as <Video 1>") + f", doing what the performer in <Video 1> does. The performer of <Video 1> does not appear; only <Subject 1> appears, with the face, hair, accessories, and outfit of {lp}." + snd,
          "",
          "retention_analysis:",
-         "<Subject 1> (throughout [Shot 1]): face, identity, hairstyle, accessories, and outfit fully_preserved from <Picture 1>.",
+         f"<Subject 1> (throughout [Shot 1]): face, identity, hairstyle, accessories, and outfit fully_preserved from {lp}.",
          "<Video 1> (throughout [Shot 1]): only body motion, gestures, head turns, expression timing, camera framing, background, and props attribute_transfer from <Video 1>; the performer's face, hairstyle, accessories, and clothing are not kept."]
     if forced:
         L.append("<Audio 1> (throughout [Shot 1]): speech and timing fully_copy from <Audio 1>.")
     L += ["",
           "detailed_description:",
-          "[Shot 1] Live-action shot with the same framing and camera motion as <Video 1>. The only person on screen is <Subject 1>, looking exactly like <Picture 1> in every frame: the same face and face shape, the same hairstyle and hair length, and wearing everything that is worn in <Picture 1>. "
-          "From the first frame to the last, <Subject 1> wears the same outfit in the same color and exactly the same accessories as in <Picture 1>, nothing added. "
+          f"[Shot 1] Live-action shot with the same framing and camera motion as <Video 1>. The only person on screen is <Subject 1>, looking exactly like {lp} in every frame: the same face and face shape, the same hairstyle and hair length, and wearing everything that is worn in {lp}. "
+          f"From the first frame to the last, <Subject 1> wears the same outfit in the same color and exactly the same accessories as in {lp}, nothing added. "
           "The face, hairstyle, accessories, and clothes of the performer in <Video 1> are completely replaced and are not visible in any frame. "
           f"<Subject 1> makes the same gestures, posture shifts, {lip} as the performer in <Video 1>, holding the same props. "
           + ((f"The background is the scene shown in <Picture {scene_pic}>" + (f" ({env})" if env else "") if scene_pic else f"The background is a new setting: {env}")
@@ -1642,61 +1743,196 @@ def look_text(look, zh=False):
     return ("，" if zh else "; ").join(parts)
 
 
-def expand_prompt(tab, req, looks=None):
-    """补齐成六段式，并把人物图上填写的外貌带进去。looks 按 <Picture 1>、<Picture 2>… 的顺序。"""
+def _looks_scene_indices(looks, npic):
+    """允许第 1 张在内的任意图片标成场景图。未显式开关但只填了环境、没填人物外貌的也算场景图。"""
     looks = [x if isinstance(x, dict) else None for x in (looks or [])]
-    look = next((x for x in looks if look_zh(x)), None)
-    # 场景图：环境页里打开了「背景用这张图」的那张（第一张固定是人物图）。环境文字优先用场景图上填的
-    # 没动过开关、只填了环境没填人物的图，也当场景图（不然它会被当成人物的另一个角度）
-    is_scene = lambda x: x.get("scene") is True or (x.get("scene") is None and bool(env_zh(x)) and not look_zh(x))
-    scene_pic = next((i + 1 for i, x in enumerate(looks) if i and x and is_scene(x)), None)
-    env = env_zh(looks[scene_pic - 1]) if scene_pic else ""
-    env = env or next((env_zh(x) for x in looks if env_zh(x)), "")
-    full = _expand_prompt(tab, req, look_zh(look), scene_pic, env)
+    is_scene = lambda x: x is not None and (x.get("scene") is True or (x.get("scene") is None and bool(env_zh(x)) and not look_zh(x)))
+    return [i + 1 for i, x in enumerate(looks[:npic]) if is_scene(x)], looks
+
+
+def _refmod_modality_counts(refmods, req=None):
+    """计算启用的 RefMod 在 Qwen3-VL 中占用的 <Picture>/<Video>/<Audio> 数量。"""
+    if not refmods or not tela_caps().get("refmod_present"):
+        return 0, 0, 0
+    opts = [str(x) for x in ((req or {}).get("options") or [])]
+    if any(o.lower() == "remake=on" for o in opts):
+        return 0, 0, 0
+    by_name = {x["name"]: x for x in list_refmods()}
+    pi = vi = ai = 0
+    for rm in refmods:
+        if not isinstance(rm, dict) or not rm.get("name"):
+            continue
+        try:
+            st = float(rm.get("strength", 1))
+            cp = max(1, min(10, int(rm.get("copies", 1))))
+        except (TypeError, ValueError):
+            st, cp = 1.0, 1
+        if st <= 0:
+            continue
+        info = by_name.get(str(rm["name"]))
+        members = (info or {}).get("members") or [{"kind": (info or {}).get("kind") or "image"}]
+        for m in members:
+            k = m.get("kind") or "image"
+            if k == "audio":
+                ai += cp
+            elif k == "video":
+                vi += cp
+            else:
+                pi += cp
+    return pi, vi, ai
+
+
+def expand_prompt(tab, req, looks=None, refmods=None):
+    """补齐成六段式，并把人物图上填写的外貌带进去。looks 按普通上传的 <Picture> 顺序排列（如有 RefMod 则序号顺延）。"""
+    rm_pic, rm_vid, rm_aud = _refmod_modality_counts(refmods, req)
+    looks_in = [x if isinstance(x, dict) else None for x in (looks or [])]
+    is_scene = lambda x: x is not None and (x.get("scene") is True or (x.get("scene") is None and bool(env_zh(x)) and not look_zh(x)))
+    look = next((x for x in looks_in if not is_scene(x) and look_zh(x)), None)
+    scene_pics = [rm_pic + i + 1 for i, x in enumerate(looks_in) if is_scene(x)]
+    scene_pic = scene_pics[0] if scene_pics else None
+    env = env_zh(looks_in[scene_pic - rm_pic - 1]) if scene_pic else ""
+    env = env or next((env_zh(x) for x in looks_in if env_zh(x)), "")
+    full = _expand_prompt(tab, req, look_zh(look), scene_pic, env, scene_pics=scene_pics,
+                          rm_pic=rm_pic, rm_vid=rm_vid, rm_aud=rm_aud)
     if not full or not look:
         return full
     en, zh = look_text(look), look_zh(look)
-    for a, b in (("The person shown in <Picture 1>,", f"The person shown in <Picture 1> ({en}),"),
+    # 找出实际作为人物主的 <Picture n>，把外貌精确插在对应标签旁
+    if rm_pic > 0:
+        person_lead = 1
+    else:
+        person_lead = next((i + 1 for i, x in enumerate(looks_in) if not is_scene(x)), 1)
+    ptag = f"<Picture {person_lead}>"
+    for a, b in ((f"The person shown in {ptag},", f"The person shown in {ptag} ({en}),"),
                  ("The only person on screen is <Subject 1>,", f"The only person on screen is <Subject 1> ({en}),"),
-                 ("<Subject 1> 是 <Picture 1> 中的目标人物", f"<Subject 1> 是 <Picture 1> 中的目标人物（{zh}）")):
+                 (f"<Subject 1> 是 {ptag} 中的目标人物：", f"<Subject 1> 是 {ptag} 中的目标人物（{zh}）：")):
         full = full.replace(a, b, 1)
     return full
 
 
-def _expand_prompt(tab, req, look="", scene_from_card=None, env=""):
-    """把一句话的人物替换 / 动作迁移提示词，按通用规则补齐成 H3 Ref2VA 的六段式。
-    不满足条件（不是人物替换页、已经是六段式、缺人物图或参考视频）时返回 None，原样发送。"""
+def _expand_image_only_ref(text, person_pics, scene_pics, audio, look, env):
+    """无参考视频（仅有参考图：人物+场景，或纯场景图）时的六段式补齐。"""
+    forced = audio == "forced"
+    ev = f"（{env}）" if env else ""
+    lk = f"（{look}）" if look else ""
+    L = ["subject_definitions:"]
+    if person_pics:
+        lead = person_pics[0]
+        extra = [i for i in person_pics if i != lead]
+        more = "、" + "、".join(f"<Picture {i}>" for i in extra) + " 是同一个人的其他角度和特写，五官以其中最清楚的那张脸为准。" if extra else ""
+        L.append(f"<Subject 1> 是 <Picture {lead}> 中的目标人物{lk}：脸、五官、发型、身材比例、服装和配饰全部按 <Picture {lead}>。{more}")
+        if scene_pics:
+            sp = scene_pics[0]
+            more_s = ("；" + "、".join(f"<Picture {i}>" for i in scene_pics[1:]) + " 提供同一场景的其他角度与细节") if len(scene_pics) > 1 else ""
+            L.append(f"<Subject 2> 是 <Picture {sp}> 里的场景{ev}：地点、建筑空间、布局、主要物件、材质、光线方向和颜色都按 <Picture {sp}>{more_s}。")
+    else:
+        sp = scene_pics[0]
+        more_s = ("；" + "、".join(f"<Picture {i}>" for i in scene_pics[1:]) + " 提供该场景或物体的补充参考视角") if len(scene_pics) > 1 else ""
+        L.append(f"<Subject 1> 是 <Picture {sp}> 里的场景与环境{ev}：地点、布局、主要物件、材质、光线方向和颜色全部按 <Picture {sp}>{more_s}。")
+    if forced:
+        L.append("<Audio 1> 是提供声音的音频参考。")
+    L += ["", "summary:"]
+    reuse = " + audio reuse" if forced else ""
+    if person_pics:
+        where = "在 <Subject 2> 的场景里" if scene_pics else (f"在新的场景里{ev}" if env else "在合适的新场景里")
+        L.append(f"[reference generation{reuse}] 一段新的视频：<Subject 1> {where}按照用户要求进行动作与表演，人物的脸、发型和服装保持 <Picture {person_pics[0]}>，人物受光与色调跟场景自然一致。")
+    else:
+        L.append(f"[reference generation{reuse}] 一段新的视频：在 <Subject 1>（<Picture {scene_pics[0]}>）的场景中生成画面并完成用户要求的动作与构图，人物与环境的光照、影子和色调完全融为一体。")
+    L += ["", "retention_analysis:"]
+    if person_pics:
+        all_p = "、".join(f"<Picture {i}>" for i in person_pics)
+        L.append(f"<Subject 1> (throughout [Shot 1]): 脸、身份、发型、配饰和服装 fully_preserved from {all_p}，受光与色调融入画面场景。")
+        if scene_pics:
+            all_s = "、".join(f"<Picture {i}>" for i in scene_pics)
+            L.append(f"<Subject 2> (throughout [Shot 1]): 场景的地点、布局、物件、材质、光线和颜色 fully_preserved from {all_s}。")
+    else:
+        all_s = "、".join(f"<Picture {i}>" for i in scene_pics)
+        L.append(f"<Subject 1> (throughout [Shot 1]): 场景布局、建筑环境、物体、材质、光线和色调 fully_preserved from {all_s}。")
+    if forced:
+        L.append("<Audio 1> (throughout [Shot 1]): 语音和声音特征 partially_copy from <Audio 1>.")
+    L += ["", "detailed_description:"]
+    if person_pics:
+        where = "是 <Subject 2> 的场景，地点、布局和光线都按 <Picture {}>".format(scene_pics[0]) if scene_pics else (f"是这样的场景：{env}" if env else "根据下方用户要求构建")
+        L.append(f"[Shot 1] 真人实拍镜头，画面背景{where}。<Subject 1>{lk} 从头到脚保持 <Picture {person_pics[0]}> 的五官、发型、服装和配饰，画面连贯自然。")
+    else:
+        L.append(f"[Shot 1] 真人实拍镜头，背景空间和主要景物完全按 <Picture {scene_pics[0]}>（<Subject 1>{ev}）呈现。画面里生成的人物自然出现在场景地面与空间透视中，皮肤、头发和衣物的光照、阴影和色温与 <Picture {scene_pics[0]}> 一致。")
+    L.append(f"真实画质，动作自然连贯，皮肤有自然纹理。用户要求：{text}")
+    L += ["", "overall_soundscape:",
+          "<Audio 1> 的声音特征。" if forced else ("和画面动作同步的现场自然环境声。" if audio == "generate" else "无。"),
+          "", "non_diegetic_music:", "无。"]
+    return "\n".join(L)
+
+
+def _expand_prompt(tab, req, look="", scene_from_card=None, env="", scene_pics=None, rm_pic=0, rm_vid=0, rm_aud=0):
+    """把一句话的人物替换 / 动作迁移 / 场景图参考提示词，按通用规则补齐成 H3 Ref2VA 的六段式。
+    不满足条件（不是人物替换页、已经是六段式、既没有参考图也没有图片 RefMod）时返回 None，原样发送。"""
     text = (req.get("prompt") or "").strip()
     if tab != "ref" or not text or SIX_RE.search(text):
         return None
     kinds = [kind_of(ref_base(r)) for r in req.get("refs") or []]
     npic, nvid = kinds.count("image"), kinds.count("video")
-    if not npic or not nvid:
+    total_pic = rm_pic + npic
+    if not total_pic:
         return None
     audio = req.get("audio") or "forced"
+    if not nvid and audio == "forced" and "audio" not in kinds and rm_aud == 0:
+        audio = "generate"
     forced = audio == "forced"
     transfer = bool(TRANSFER_RE.search(text)) and not REPLACE_RE.search(text)
-    scene_pic = None
-    if transfer and npic >= 2:
+    explicit_scenes = [n for n in (scene_pics or []) if 1 <= n <= total_pic]
+    scene_pic = explicit_scenes[0] if explicit_scenes else None
+    if not scene_pic and (transfer or not nvid):
         m = SCENE_RE.search(text)
         if m:
             n = int(m.group(2) or m.group(3))
-            if 2 <= n <= npic:
+            if (2 if total_pic >= 2 else 1) <= n <= total_pic:
                 scene_pic = n
-    if scene_from_card and 2 <= scene_from_card <= npic:
+                explicit_scenes = [n]
+    if scene_from_card and 1 <= scene_from_card <= total_pic and scene_from_card not in explicit_scenes:
         scene_pic = scene_from_card
-    person_pics = [i for i in range(1, npic + 1) if i != scene_pic]
-    extra = [i for i in person_pics if i != 1]
+        explicit_scenes = [scene_from_card] + explicit_scenes
+    person_pics = [i for i in range(1, total_pic + 1) if i not in explicit_scenes]
+    # 无参考视频：仅凭参考图（人物图 / 场景图 / 两者皆有）自由生成视频
+    if not nvid:
+        all_scenes = explicit_scenes if (explicit_scenes or person_pics) else list(range(1, total_pic + 1))
+        return _expand_image_only_ref(text, person_pics, all_scenes, audio, look, env)
+    # 有参考视频，但所有图片都标成了场景图（没有人物参考图）：按场景迁移/换背景生成，不要强把场景图当人物
+    if not person_pics:
+        sp = scene_pic or 1
+        ev = f"（{env}）" if env else ""
+        L = ["subject_definitions:",
+             f"<Subject 1> 是 <Picture {sp}> 里的场景{ev}：地点、布局、主要物件、材质、光线方向和颜色全部按 <Picture {sp}>。",
+             "<Subject 2> 是 <Video 1> 里的人物、姿势、身体动作和镜头运动。"]
+        if forced:
+            L.append("<Audio 1> 是 <Video 1> 的同步原声。")
+        reuse = " + audio reuse" if forced else ""
+        L += ["", "summary:",
+              f"[reference generation{reuse}] 把 <Video 1> 里的人物动作和镜头放到 <Subject 1>（<Picture {sp}>）的场景里，背景完全替换为 <Picture {sp}>，人物受光与色调和场景一致。",
+              "", "retention_analysis:",
+              f"<Subject 1> (throughout [Shot 1]): 场景布局、建筑、物件、材质、光线和颜色 fully_preserved from <Picture {sp}>.",
+              "<Subject 2> (throughout [Shot 1]): <Video 1> 中人物动作、表情节奏、镜头机位与运动 attribute_transfer from <Video 1>；<Video 1> 原来的背景不保留。"]
+        if forced:
+            L.append("<Audio 1> (throughout [Shot 1]): 语音与声音节奏 fully_copy from <Audio 1>.")
+        L += ["", "detailed_description:",
+              f"[Shot 1] 真人实拍镜头，画面场景完全是 <Picture {sp}> 的环境{ev}。<Video 1> 的人物和动作在 <Picture {sp}> 的空间中自然呈现，机位与运镜跟随 <Video 1>，皮肤和衣物的光照与阴影同场景一致，真实画质。",
+              f"用户要求：{text}",
+              "", "overall_soundscape:",
+              "<Audio 1> 的原声。" if forced else ("和画面动作同步的现场环境声。" if audio == "generate" else "无。"),
+              "", "non_diegetic_music:",
+              "<Audio 1> 里的配乐，保持原片的时间。" if forced else "无。"]
+        return "\n".join(L)
+    lead = person_pics[0]
+    extra = [i for i in person_pics if i != lead]
     extra_tags = "、".join(f"<Picture {i}>" for i in extra)
     pics_all = "、".join(f"<Picture {i}>" for i in person_pics)
     if not transfer:
-        if SETTINGS.get("fill_lang") == "en":
-            return replace_template(text, extra_tags, audio, scene_pic, env)
-        return replace_template_zh(text, extra_tags, audio, look, scene_pic, env)
+        return (replace_template(text, extra_tags, audio, scene_pic, env, lead_pic=lead)
+                if SETTINGS.get("fill_lang") == "en"
+                else replace_template_zh(text, extra_tags, audio, look, scene_pic, env, lead_pic=lead))
     L = []
     # ---- subject_definitions
     L.append("subject_definitions:")
-    s1 = "<Subject 1> 是 <Picture 1> 中的目标人物：脸、五官、发型、发饰、身材比例、全身服装、配饰和鞋全部按 <Picture 1>。"
+    s1 = f"<Subject 1> 是 <Picture {lead}> 中的目标人物：脸、五官、发型、发饰、身材比例、全身服装、配饰和鞋全部按 <Picture {lead}>。"
     if extra:
         s1 += f"{extra_tags} 是同一个人的补充参考，提供脸部特写和其他角度的细节，五官以其中最清楚的那张脸为准。"
     L.append(s1)
@@ -1735,15 +1971,15 @@ def _expand_prompt(tab, req, look="", scene_from_card=None, env=""):
     L.append("detailed_description:")
     lip = "嘴型配合 <Audio 1>，" if forced else ""
     if not transfer:
-        L.append("[Shot 1] 从这个镜头的第一帧起，<Video 1> 里的主要人物就是 <Subject 1>，从头到脚都是 <Picture 1> 里的样子，看不到的背面和被遮挡的部分按 <Picture 1> 补全。"
+        L.append(f"[Shot 1] 从这个镜头的第一帧起，<Video 1> 里的主要人物就是 <Subject 1>，从头到脚都是 <Picture {lead}> 里的样子，看不到的背面和被遮挡的部分按 <Picture {lead}> 补全。"
                  "原人物的脸、五官、发型、上衣、下装、鞋和配饰全部不保留，换成 <Subject 1> 的脸、五官、发型、发饰、上衣、下装、鞋和配饰。"
-                 "人物在画面里很小的时候，轮廓是 <Subject 1> 的发型和服装；脸部特写时，脸就是 <Picture 1> 里那张脸。人物手里拿的东西照原片。")
+                 f"人物在画面里很小的时候，轮廓是 <Subject 1> 的发型和服装；脸部特写时，脸就是 <Picture {lead}> 里那张脸。人物手里拿的东西照原片。")
         L.append(f"动作跟随原片：走路、转身、坐下、抬手、跳跃和停下都按原片的姿势和时间。表情、眉眼、眨眼、视线和嘴型逐刻跟随原片，{lip}转头和换角度时保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。")
-        L.append("<Subject 1> 每一刻的颜色、明暗、饱和度和受光方向，都和人物所在位置的原片画面相同。服装的款式和本来的颜色按 <Picture 1>，只是按每一刻的环境色压暗、变色，跟周围画面融成一体，像是在原片现场一起拍下来的。"
+        L.append(f"<Subject 1> 每一刻的颜色、明暗、饱和度和受光方向，都和人物所在位置的原片画面相同。服装的款式和本来的颜色按 <Picture {lead}>，只是按每一刻的环境色压暗、变色，跟周围画面融成一体，像是在原片现场一起拍下来的。"
                  "场景、其他人物、光线、景别和运镜保留原片。真实画质，皮肤有自然纹理。")
     else:
-        where = "<Subject 3> 的场景，布局、物件和光线都按它来" if scene_pic else f"这样的场景：{env}" if env else "下面“用户的要求”里写的场景；没有写场景时，用 <Picture 1> 里人物所在的环境"
-        L.append(f"[Shot 1] 从第一帧起，画面是{where}。<Subject 1> 从头到脚都是 <Picture 1> 里的样子，看不到的背面按 <Picture 1> 补全。人物在画面里的位置、大小和机位跟 <Video 1> 一样。")
+        where = "<Subject 3> 的场景，布局、物件和光线都按它来" if scene_pic else f"这样的场景：{env}" if env else f"下面“用户的要求”里写的场景；没有写场景时，用 <Picture {lead}> 里人物所在的环境"
+        L.append(f"[Shot 1] 从第一帧起，画面是{where}。<Subject 1> 从头到脚都是 <Picture {lead}> 里的样子，看不到的背面按 <Picture {lead}> 补全。人物在画面里的位置、大小和机位跟 <Video 1> 一样。")
         L.append(f"动作跟随原片：走路、转身、抬手、跳跃、舞步和停下都按 <Video 1> 的姿势、节奏和时间。表情、视线和嘴型逐刻跟随原片，{lip}保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。")
         L.append("场景的光照在人物的皮肤、头发和每件衣服上，人物的亮度、色调和影子跟场景一致，像是在现场一起拍下来的。运镜跟随 <Video 1>。真实画质，皮肤有自然纹理。")
     L.append(f"用户的要求：{text}")
@@ -1884,6 +2120,11 @@ def run_job(job):
             # 一律给完整文件路径（中文换成英文的）：按名字找时 tela 只看启动那会儿的模型目录，之后新做的会找不到
             tgt = ascii_path(refmod_dir() / f"{nm}.safetensors")
             req["options"] = list(req["options"]) + [f"refmod={tgt}:{st:g}:{cp}"]
+        if job.get("refmods") and tela_caps()["refmod_present"]:
+            opts_now = list(req.get("options") or [])
+            if not any(str(o).split("=", 1)[0] == "refmod-present" for o in opts_now):
+                opts_now.append("refmod-present=auto")
+            req["options"] = opts_now
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -1898,11 +2139,11 @@ def run_job(job):
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if job.get("expand"):
-        full = expand_prompt(job["tab"], req, job.get("looks"))
+        full = expand_prompt(job["tab"], req, job.get("looks"), refmods=job.get("refmods"))
         if full:
             req["prompt"] = full
             job["prompt_sent"] = full
-            zh_tpl = full.startswith("subject_definitions:\n" + REPLACE_MARK)
+            zh_tpl = bool(re.match(r"subject_definitions:\n<Subject 1>：<Picture \d+> 里的人物", full))
             if zh_tpl or full.startswith("subject_definitions:\n<Subject 1>: The person shown in"):
                 # 人物替换：CFG 1 时模型会照抄参考视频，把引导强度提到 1.5 并配一句反向提示词（采样时间约翻倍）
                 if req.get("cfg") in (None, ""):
@@ -1940,11 +2181,12 @@ def run_job(job):
         req["crf"] = 0 if job.get("cut") else out_crf()
     job["request_sent"] = req
     log("已发给 tela，开始生成…")
-    res = TELA.post("/render", req)
+    res = _run_render(job, req, ext)
     if ch and req.get("first_frame") and not res.get("ok") and not job.get("cancel"):
         log(f"带首帧生成失败（{res.get('error') or '未知错误'}），去掉首帧再试一次")
         req.pop("first_frame", None)
-        res = TELA.post("/render", req)
+        job.pop("tela_video_id", None)
+        res = _run_render(job, req, ext)
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if not res.get("ok"):
@@ -1971,6 +2213,109 @@ def run_job(job):
     job["poster"] = make_poster(out, "image" if ext == ".png" else "video")
 
 
+def _extract_tela_err(res, default="tela 返回失败"):
+    if not isinstance(res, dict):
+        return default
+    err = res.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("error") or default)
+    return str(err or default)
+
+
+def _fetch_job_preview(job, vid_id):
+    code, hdrs, png = TELA.get_bytes(f"/v1/videos/{vid_id}/preview", timeout=10)
+    if code != 200 or not png:
+        return
+    p = CACHE / f"preview_{job['id'][:10]}.png"
+    tmp = CACHE / f"preview_{job['id'][:10]}.tmp.png"
+    try:
+        tmp.write_bytes(png)
+        os.replace(tmp, p)
+        job["preview_path"] = str(p)
+        if hdrs.get("x-preview-seq"):
+            job["preview_seq"] = int(hdrs["x-preview-seq"])
+        if hdrs.get("x-preview-step"):
+            job["preview_step"] = int(hdrs["x-preview-step"])
+        if hdrs.get("x-preview-steps"):
+            job["preview_steps"] = int(hdrs["x-preview-steps"])
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _run_video_async(job, req):
+    """通过异步 /v1/videos 提交视频任务：轮询真实百分比进度、抓取分步预览 PNG，并支持不重启 tela 直接取消。"""
+    code, res = TELA.post_status("/v1/videos", req, timeout=60)
+    vid_id = res.get("id") if isinstance(res, dict) else None
+    if code >= 400 or not vid_id:
+        return {"ok": False, "error": _extract_tela_err(res)}
+    job["tela_video_id"] = vid_id
+    job["progress"] = int(res.get("progress") or 0)
+    cancel_sent = False
+    last_seq = int(job.get("preview_seq") or 0)
+    while True:
+        if job.get("cancel") and not cancel_sent:
+            cancel_sent = True
+            TELA.post_status(f"/v1/videos/{vid_id}/cancel", {}, timeout=5)
+        if not TELA.alive():
+            if job.get("cancel"):
+                raise RuntimeError("已取消")
+            return {"ok": False, "error": "tela 进程意外退出"}
+        scode, st = TELA.get_json(f"/v1/videos/{vid_id}", timeout=10)
+        if scode >= 400 and scode != 404 and not isinstance(st, dict):
+            return {"ok": False, "error": f"查询进度失败：HTTP {scode}"}
+        if isinstance(st, dict) and st.get("status"):
+            if st.get("progress") is not None:
+                job["progress"] = max(0, min(100, int(st.get("progress") or 0)))
+            pstep = int(st.get("preview_step") or 0)
+            psteps = int(st.get("preview_steps") or 0)
+            pseq = int(st.get("preview_seq") or 0)
+            if pstep:
+                job["preview_step"] = pstep
+            if psteps:
+                job["preview_steps"] = psteps
+            status = st.get("status")
+            if status == "in_progress":
+                if pstep > 0 and job["stage"] in ("准备", "编码"):
+                    job["stage"] = "采样"
+                if psteps > 0 and pstep >= psteps and job["progress"] >= 92:
+                    job["stage"] = "解码"
+            if pseq > last_seq:
+                _fetch_job_preview(job, vid_id)
+                last_seq = max(last_seq, pseq)
+            if status == "completed":
+                job["progress"] = 100
+                tela_stats = dict(st.get("tela") or {})
+                if "dit_ms" in tela_stats and "sample_ms" not in tela_stats:
+                    tela_stats["sample_ms"] = tela_stats["dit_ms"]
+                return {"ok": True, "id": vid_id, **tela_stats}
+            if status == "failed":
+                if job.get("cancel") or str(st.get("error") or "").lower() == "cancelled":
+                    raise RuntimeError("已取消")
+                return {"ok": False, "error": _extract_tela_err(st)}
+        time.sleep(0.35)
+
+
+def _run_render(job, req, ext):
+    caps = tela_caps()
+    if ext == ".mp4" and caps.get("async_preview") and caps.get("allow_local_paths"):
+        return _run_video_async(job, req)
+    return TELA.post("/render", req)
+
+
+def _cancel_running_job(cur):
+    if not cur:
+        return
+    cur["cancel"] = True
+    vid_id = cur.get("tela_video_id")
+    if vid_id:
+        threading.Thread(target=TELA.post_status, args=(f"/v1/videos/{vid_id}/cancel", {}), kwargs={"timeout": 5}, daemon=True).start()
+    else:
+        TELA.stop()
+
+
 def worker():
     while True:
         with QUEUE_LOCK:
@@ -1988,6 +2333,11 @@ def worker():
             log(("已取消 " if job.get("cancel") else "失败 ") + f"{job['id'][:6]} · {e}")
         job["finished_at"] = time.time()
         job["stage"] = ""
+        if job.get("preview_path"):
+            try:
+                Path(job["preview_path"]).unlink(missing_ok=True)
+            except Exception:
+                pass
         with QUEUE_LOCK:
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
@@ -2019,8 +2369,12 @@ threading.Thread(target=worker, daemon=True).start()
 def job_brief(job):
     now = time.time()
     req = job["request"]
+    pp = job.get("preview_path")
     return {
         "id": job["id"], "tab": job["tab"], "status": job["status"], "stage": job.get("stage", ""),
+        "progress": job.get("progress"), "preview_seq": job.get("preview_seq") or 0,
+        "preview_step": job.get("preview_step") or 0, "preview_steps": job.get("preview_steps") or 0,
+        "has_preview": bool(pp and Path(pp).is_file()),
         "prompt": req.get("prompt", "")[:120], "frames": req.get("frames"), "size": req.get("size"),
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
@@ -2145,6 +2499,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(UPDATER.snapshot())
         if path == "/api/status":
             return self.send_json(self.status())
+        if path == "/api/jobs/preview":
+            jid = q.get("id", [""])[0]
+            cur = CURRENT["job"]
+            pp = cur.get("preview_path") if (cur and cur.get("id") == jid) else None
+            if not pp and re.fullmatch(r"[0-9a-f]{10,64}", jid):
+                cand = CACHE / f"preview_{jid[:10]}.png"
+                if cand.is_file():
+                    pp = str(cand)
+            if pp and Path(pp).is_file():
+                p = Path(pp)
+                data = p.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            return self.send_json({"ok": False, "error": "no preview yet"}, 404)
         if path == "/api/log":
             return self.send_json({"ok": True, "lines": list(TELA.log)[-300:]})
         if path == "/api/history":
@@ -2189,7 +2562,11 @@ class Handler(BaseHTTPRequestHandler):
         prof = TELA.profile
         return {
             "ok": True,
-            "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health, "multi_audio": tela_caps()["multi_audio"], "new": tela_caps()["new"],
+            "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health,
+                     "multi_audio": tela_caps()["multi_audio"], "new": tela_caps()["new"],
+                     "async_preview": tela_caps()["async_preview"],
+                     "refmod_present": tela_caps()["refmod_present"],
+                     "allow_local_paths": tela_caps()["allow_local_paths"],
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
@@ -2420,7 +2797,7 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_expand(self):
         """预览：这句提示词会被补齐成什么样。"""
         body = self.read_json()
-        full = expand_prompt(body.get("tab"), body.get("request") or {}, body.get("looks"))
+        full = expand_prompt(body.get("tab"), body.get("request") or {}, body.get("looks"), refmods=body.get("refmods"))
         return self.send_json({"ok": True, "prompt": full})
 
     def post_api_meta(self):
@@ -2496,8 +2873,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": True})
         cur = CURRENT["job"]
         if cur and cur["id"] == jid:
-            cur["cancel"] = True
-            TELA.stop()
+            _cancel_running_job(cur)
             return self.send_json({"ok": True})
         return self.send_json({"ok": False, "error": "任务不存在"}, 404)
 
@@ -2508,8 +2884,7 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE.clear()
         cur = CURRENT["job"]
         if cur:
-            cur["cancel"] = True
-            TELA.stop()
+            _cancel_running_job(cur)
         return self.send_json({"ok": True, "queued": n, "running": bool(cur)})
 
     def post_api_history_star(self):

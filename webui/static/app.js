@@ -110,8 +110,8 @@ const TABS = {
   ref: {
     name: '人物替换 / 多图参考 / 动作迁移', short: '人物替换', label: '人物替换/多图参考', icon: 'users',
     slots: [
-      { key: 'pics', label: '人物图', kind: 'image', multi: true, tip: '按顺序对应 <Picture 1>、<Picture 2>…，可放全身图 + 脸部特写' },
-      { key: 'video', label: '参考视频', kind: 'video', tip: '动作来源，对应 <Video 1>。可以只截其中一段' },
+      { key: 'pics', label: '参考图（人物/场景）', kind: 'image', multi: true, tip: '按顺序对应 <Picture 1>、<Picture 2>…；可放人物全身/特写、道具或场景图（点下方标签可设「场景图」）' },
+      { key: 'video', label: '参考视频', kind: 'video', tip: '可选：动作来源，对应 <Video 1>。可以只截其中一段' },
       { key: 'vids', label: '附加参考视频', kind: 'video', optional: true, multi: true, max: 3, needNew: true, tip: '可选，最多 3 段，按顺序对应 <Video 2>、<Video 3>、<Video 4>。可以一段给动作、一段给场景和镜头；时长跟中间那段参考视频走' },
       { key: 'mask', label: '重绘遮罩', kind: 'image', also: 'video', single: true, plain: '遮罩', needNew: true, show: s => (s.inp || {}).mode === 'mask', tip: '白色的地方重画，黑色的地方保留，灰色是过渡。放一张黑白 PNG，或一段和参考视频一样长的黑白视频' },
       { key: 'audio', label: '音频参考', kind: 'audio', optional: true, multi: true, max: 3, tip: '可选，单独提供一段声音', tipMulti: '可选，最多 3 段。按顺序对应 <Audio 1>、<Audio 2>、<Audio 3>，可以给不同的人各配一个音色' },
@@ -130,8 +130,10 @@ const TABS = {
       ['人物替换 · 六段式手动填写', "subject_definitions:\n<Subject 1> 是 <Picture 1> 中的目标人物：脸、五官、［发型］、身材比例、［上衣］、［下装］和［配饰］全部按 <Picture 1>。\n<Subject 2> 是 <Video 1> 中那个［原人物的一句外观］完整的身体动作和面部表演，由 <Subject 1> 完成。\n<Audio 1> 是 <Video 1> 的同步原声。\n\nsummary:\n[video editing + audio reuse] 把 <Video 1> 里［在哪、做什么］的［原人物］换成 <Subject 1>，动作和表情跟随原片，人物和画面一样是［一句环境色］，场景和镜头保留原片。\n\nretention_analysis:\n<Subject 1>: fully_preserved - 长相、脸型、发型、身材、服装和配饰全部来自 <Picture 1>，整体色调和受光融入 <Video 1>。\n<Video 1>: weak_reference - 场景、其他人物、道具、光线、色调、机位、景别、运镜和节奏。\n<Subject 2>: attribute_transfer - 原片的动作、姿势、表情、视线和嘴型由 <Subject 1> 完成。\n<Audio 1>: partially_copy - 原片的声音。\n\ndetailed_description:\n[Shot 1] 从这个镜头的第一帧起，<Video 1> 里［位置 + 外观］的那个人就是 <Subject 1>，从头到脚都是 <Picture 1> 里的样子。原人物的［发型、上衣、下装、配饰］，换成人物的［发型、上衣、下装、配饰］。人物手里拿的东西照原片。\n动作跟随原片：［一两句动作，按顺序］。表情、眉眼、眨眼、视线和嘴型逐刻跟随原片，嘴型配合 <Audio 1>，转头和换角度时保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。\n［环境色：画面整体是什么颜色，人物的皮肤、头发和每件衣服在这种光下是什么颜色］\n服装的款式和本来的颜色按 <Picture 1>，跟周围画面融成一体，像是在原片现场一起拍下来的。场景、光线、景别和运镜保留原片。真实画质，皮肤有自然纹理。\n\noverall_soundscape:\n<Audio 1> 的原声。\n\nnon_diegetic_music:\n<Audio 1> 里的配乐，保持原片的时间。"],
       ['动作迁移', '<Picture 1> 里的人在［场景］中，完整做出 <Video 1> 里的动作，镜头跟随人物，表情自然变化，真实画质。'],
       ['多图参考', '<Picture 1> 是人物全身，<Picture 2> 是脸部特写。把 <Video 1> 里的人换成这个人，五官以 <Picture 2> 为准，保留动作和光线。'],
+      ['场景图 · 在指定场景生成动作', '<Picture 1> 是场景图。一名身穿［服装］的［人物］在 <Picture 1> 的场景里［跳舞 / 做动作］，光照与地面影子自然融入环境，真实画质。'],
+      ['人物 + 场景图 · 无参考视频', '<Picture 1> 是人物，<Picture 2> 是场景。让 <Picture 1> 里的人站在 <Picture 2> 的场景里［动作描述］，人物光影融入场景，真实画质。'],
     ],
-    need: s => (s.assets.pics.length || s.assets.video.length) ? '' : '至少放一张人物图或一段参考视频',
+    need: s => (s.assets.pics.length || s.assets.video.length || (isNew() && (s.refmods || []).some(x => x.name && +x.strength > 0))) ? '' : '至少放一张参考图、一段参考视频，或挂一个有效 RefMod',
   },
   fl: {
     name: '首尾帧', short: '首尾帧', icon: 'frames',
@@ -210,6 +212,7 @@ const DEF = tab => {
 
 // ================================================================== 状态
 let CFG = { checkpoints: [], loras: [] };
+let REFMODS = [];
 let SETTINGS = {};
 let ST = {};
 let tab = TAB_IDS.includes(localStorage.getItem('h3tela_tab')) ? localStorage.getItem('h3tela_tab') : 'ref';
@@ -220,6 +223,15 @@ let view = { ref: 'side', fl: 'result' };
 let filter = 'all';
 let UPLOADING = {};                   // `${tab}:${slot}` -> [{name,pct}]
 let lastCur = null;
+let lastPvKey = '';
+
+async function refreshRefmods(quiet = true) {
+  try {
+    const r = await api('/api/refmods');
+    if (r && Array.isArray(r.refmods)) REFMODS = r.refmods;
+  } catch (e) { if (!quiet) toast('读取 RefMod 列表失败', 'err'); }
+  return REFMODS;
+}
 
 // 存档、历史记录里的老参数补齐成当前版本的样子：新加的素材格（额外视频、遮罩、底图…）没有就补空的
 function fillState(t, src) {
@@ -303,11 +315,72 @@ const shortName = p => (p || '').split(/[\\/]/).pop().replace(/\.safetensors$/, 
 // ================================================================== 素材
 // 一个素材槽最多放几个。音频参考要新版 tela 才能放多段，旧引擎只认一段
 const isNew = () => !!(STATUS.tela && STATUS.tela.new);      // 0.5 以后的 tela
+const isRefmodPresent = (t = tab) => !!(STATUS.tela && STATUS.tela.refmod_present) && !(t === 'ref' && presetOf(t).id === 'remake');
 const slotMax = sl => (sl.needNew && !isNew()) ? 0 : !sl.multi ? 1 : sl.kind === 'audio' ? ((STATUS.tela && STATUS.tela.multi_audio) ? (sl.max || 1) : 1) : (sl.max || Infinity);
 const slotMulti = sl => !!sl.multi && slotMax(sl) > 1;
+function refmodEntries(t = tab) {
+  if (!isNew() || !isRefmodPresent(t)) return [];
+  const rms = (ST[t] && ST[t].refmods) || [];
+  let pi = 0, vi = 0, ai = 0;
+  const out = [];
+  for (const r of rms) {
+    if (!r || !r.name || +r.strength <= 0) continue;
+    const copies = Math.max(1, Math.min(10, parseInt(r.copies || 1) || 1));
+    const info = REFMODS.find(x => x.name === r.name);
+    const members = (info && Array.isArray(info.members) && info.members.length)
+      ? info.members
+      : [{ kind: (info && info.kind) || 'image', name: r.name, concept_type: (info && info.concept_type) || '' }];
+    for (const m of members) {
+      for (let c = 0; c < copies; c++) {
+        const k = m.kind || 'image';
+        const lbl = k === 'audio' ? `Audio ${++ai}` : k === 'video' ? `Video ${++vi}` : `Picture ${++pi}`;
+        const memName = members.length > 1 ? `${r.name}/${m.name}` : r.name;
+        out.push({ tag: `<${lbl}>`, label: lbl, name: copies > 1 ? `${memName} #${c + 1}` : memName,
+          refmod: r.name, kind: k, slot: 'RefMod' });
+      }
+    }
+  }
+  return out;
+}
+// 把同一个 RefMod 里同类型的多张参考图合并成 1 个标签/选项，避免 4 张图刷出 4 个重复按钮
+function refmodGroups(t = tab) {
+  const raw = refmodEntries(t), out = [], map = new Map();
+  for (const x of raw) {
+    const key = `${x.refmod}\0${x.kind}`;
+    let g = map.get(key);
+    if (!g) {
+      g = { refmod: x.refmod, kind: x.kind, items: [] };
+      map.set(key, g);
+      out.push(g);
+    }
+    g.items.push(x);
+  }
+  const kindZh = { image: '图', video: '视频', audio: '音频' };
+  return out.map(g => {
+    const n = g.items.length, first = g.items[0].label, last = g.items[n - 1].label;
+    const prefix = first.split(' ')[0];
+    const n1 = first.split(' ')[1], n2 = last.split(' ')[1];
+    const rangeTag = n > 1 ? `${prefix} ${n1}..${n2}` : first;
+    const insTag = g.items.map(x => x.tag).join('、');
+    return {
+      refmod: g.refmod,
+      kind: g.kind,
+      count: n,
+      tag: insTag,
+      label: n > 1 ? `${g.refmod} (${rangeTag})` : `${first} · ${g.refmod}`,
+      chipText: g.refmod,
+      chipSub: n > 1 ? `${n}${kindZh[g.kind] || ''} · ${rangeTag}` : first,
+      slot: n > 1 ? `RefMod (${n}${kindZh[g.kind] || ''})` : 'RefMod',
+      search: `${g.refmod} ${g.items.map(x => x.label).join(' ')}`,
+    };
+  });
+}
 function tokens(t = tab) {
   const s = ST[t], out = {};
-  let pi = 0, vi = 0, ai = 0;
+  const rm = refmodEntries(t);
+  let pi = rm.filter(x => x.kind === 'image').length;
+  let vi = rm.filter(x => x.kind === 'video').length;
+  let ai = rm.filter(x => x.kind === 'audio').length;
   for (const sl of TABS[t].slots) {
     out[sl.key] = s.assets[sl.key].map(x => sl.plain ? sl.plain : sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
       : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : `Audio ${++ai}`);
@@ -658,11 +731,12 @@ function paintPrompt() {
   hl.innerHTML = esc(ta.value).replace(/&lt;(Picture|Video|Audio) ?\d+&gt;/g, m => `<mark>${m}</mark>`).replace(/&lt;\/?d&gt;/g, m => `<mark class="d">${m}</mark>`) + '\n';
   hl.scrollTop = ta.scrollTop;
 }
-const canFill = (s = S()) => tab === 'ref' && s.assets.pics.length && s.assets.video.length;
-const oneLiner = (s = S()) => tab === 'ref' && !s.autoFill && s.assets.pics.length && s.assets.video.length && s.prompt.trim() && !/subject_definitions|detailed_description/.test(s.prompt);
+const canFill = (s = S()) => tab === 'ref' && (s.assets.pics.length > 0 || refmodEntries().some(x => x.kind === 'image'));
+const oneLiner = (s = S()) => tab === 'ref' && !s.autoFill && (s.assets.pics.length || refmodEntries().some(x => x.kind === 'image')) && s.assets.video.length && s.prompt.trim() && !/subject_definitions|detailed_description/.test(s.prompt);
 function renderComposerBar() {
   const t = TABS[tab], s = S();
-  const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video)/.test(x));
+  const rmTk = refmodGroups();
+  const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video|Audio)/.test(x));
   const n = t.image ? s.count : 1;
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
   const g = tab === 'ref' && guideOf();
@@ -673,9 +747,16 @@ function renderComposerBar() {
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
   const extra = (t.window && s.winOn) || s.sampler || s.steps !== '' || s.cfg !== '';
   const pill = (k, icn, html, cls = '') => `<button class="pill ${cls} ${sheetKey === k ? 'on' : ''}" data-sheet="${k}">${ic(icn, 's')}<span>${html}</span></button>`;
-  $('#compBar').innerHTML = `<div class="tools">` +
-    tk.map(x => { const pi = tab === 'ref' && /^Picture (\d+)$/.exec(x), lk = pi && lookOf(+pi[1] - 1);
-      return `<button class="tok ${pi ? (hasLook(lk) ? 'looked' : 'nolook') : ''}" data-ins="&lt;${x}&gt;" ${pi ? `data-look="${+pi[1] - 1}"` : ''} title="${pi ? (hasLook(lk) ? '已填：' + esc(lookLine(lk)) + ' · 点一下修改' : '点一下填写这张图的人物外貌或环境（类型、发型、发色、上衣、下装、配饰），会带进自动补齐的提示词里。不填容易照抄原片') : `在光标处插入 &lt;${x}&gt;`}">${ic(x.startsWith('V') ? 'video' : 'image', 's')}${x}${pi ? '<i class="lk"></i>' : ''}</button>`; }).join('') +
+  const rmBtns = rmTk.map(r => `<button class="tok rm" data-ins="${esc(r.tag)}" title="RefMod 锁定：点一下或输入 @ 插入 ${esc(r.tag)}（${esc(r.refmod)}）">${ic(r.kind === 'audio' ? 'music' : r.kind === 'video' ? 'video' : 'image', 's')}${esc(r.chipText)}<small>· ${esc(r.chipSub)}</small></button>`).join('');
+  let rawPicCursor = 0;
+  const assetBtns = tk.map(x => {
+    const isPic = /^Picture (\d+)$/.test(x);
+    const idx = isPic ? rawPicCursor++ : null;
+    const lk = idx !== null && tab === 'ref' ? lookOf(idx) : null;
+    const icn = x.startsWith('V') ? 'video' : x.startsWith('A') ? 'music' : 'image';
+    return `<button class="tok ${idx !== null && tab === 'ref' ? (hasLook(lk) ? 'looked' : 'nolook') : ''}" data-ins="&lt;${x}&gt;" ${idx !== null && tab === 'ref' ? `data-look="${idx}"` : ''} title="${idx !== null && tab === 'ref' ? (hasLook(lk) ? '已填：' + esc(lookLine(lk)) + ' · 点一下修改' : '点一下设置这张图是「人物外貌」还是「场景/背景图」（第 1 张也可以设为场景图）') : `在光标处插入 &lt;${x}&gt;`}">${ic(icn, 's')}${x}${idx !== null && tab === 'ref' ? '<i class="lk"></i>' : ''}</button>`;
+  }).join('');
+  $('#compBar').innerHTML = `<div class="tools">` + rmBtns + assetBtns +
     (t.dialogue ? `<button class="tok plain" data-dlg="1">${ic('mic', 's')}台词</button>` : '') +
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
@@ -772,19 +853,19 @@ function lookCard(anchor, i) {
   };
   const draw = (focus = true) => {
     const env = lk.page === 'env';
-    el.innerHTML = `<div class="lk-h"><img src="${fileUrl(item.poster || item.path)}" alt=""><div><b>${esc(name)} 的${env ? '环境' : '外貌'}</b><span>${env
-        ? '填了会带进自动补齐的提示词，把背景换成这里描述的样子。不填就保留参考视频原来的背景。'
-        : '填了会带进自动补齐的提示词，告诉模型要换成什么样的人。想到什么填什么，不用全填。'}</span></div></div>
-      <div class="lk-tabs" role="tablist"><button data-page="person" class="${env ? '' : 'on'}" role="tab">${ic('users', 's')}人物<i></i></button><button data-page="env" class="${env ? 'on' : ''}" role="tab">${ic('image', 's')}环境<i></i></button></div>
-      ${env ? `<div class="lk-scene ${i ? '' : 'off'}"><div><b>背景用这张图</b><span>${i ? '打开后这张图当场景图：地点、布局和物件按它来，不再当作人物的另一个角度' : '第一张固定是人物图。在这里填的环境，会用文字描述新的背景'}</span></div><button class="toggle ${lk.scene && i ? 'on' : ''}" data-a="scene" ${i ? '' : 'disabled'}></button></div>` : ''}
+    el.innerHTML = `<div class="lk-h"><img src="${fileUrl(item.poster || item.path)}" alt=""><div><b>${esc(name)} 的${env ? '环境/场景' : '外貌'}</b><span>${env
+        ? '打开「背景/场景用这张图」时，这张图只作为场景参考；不填人物外貌也能在场景里生成或驱动人物动作。'
+        : '填了会带进自动补齐的提示词，告诉模型要换成什么样的人。如果这张其实是场景图，点右边「环境 / 场景」。'}</span></div></div>
+      <div class="lk-tabs" role="tablist"><button data-page="person" class="${env ? '' : 'on'}" role="tab">${ic('users', 's')}人物<i></i></button><button data-page="env" class="${env ? 'on' : ''}" role="tab">${ic('image', 's')}环境 / 场景<i></i></button></div>
+      ${env ? `<div class="lk-scene"><div><b>场景 / 背景用这张图</b><span>打开后这张图当场景/背景图：地点、布局、物件和光线按它来，不再强迫当人物参考</span></div><button class="toggle ${lk.scene ? 'on' : ''}" data-a="scene"></button></div>` : ''}
       ${F().map(([k, lab, ph]) => `<label class="lk-f"><span>${lab}</span><input data-k="${k}" value="${esc(lk[k] || '')}" placeholder="${ph}" maxlength="80"></label><div class="lk-chips" data-for="${k}">${(LOOK_OPT[k] || []).map(w => `<button data-opt="${k}" data-v="${w}">${w}</button>`).join('')}</div>`).join('')}
       <div class="lk-foot"><button class="gbtn" data-a="ins">插入 ${esc(tag)}</button><span class="grow"></span><button class="gbtn" data-a="clear">清空这一页</button><button class="gbtn on" data-a="ok">完成</button></div>`;
     place(); paint();
     if (focus) ($$('input', el).find(x => !x.value) || $('input', el)).focus();
   };
   draw();
-  // 第二张起：只填了环境、没填人物的图，自动当场景图（用户自己关掉过开关就不再自动开）
-  const autoScene = k => { if (i && lk.scene === undefined && lk[k] && ENV_F.some(([x]) => x === k) && !hasPerson(lk)) { lk.scene = true; const t = $('[data-a="scene"]', el); if (t) t.classList.add('on'); } };
+  // 任意图片：只填了环境、没填人物外貌的，自动当场景图（用户自己关掉过开关就不再自动开）
+  const autoScene = k => { if (lk.scene === undefined && lk[k] && ENV_F.some(([x]) => x === k) && !hasPerson(lk)) { lk.scene = true; const t = $('[data-a="scene"]', el); if (t) t.classList.add('on'); } };
   el.addEventListener('input', e => { const k = e.target.dataset.k; if (k) { lk[k] = e.target.value; autoScene(k); save(); paint(); } });
   el.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset.k) { e.preventDefault(); const ins = $$('input', el), n = ins.indexOf(e.target); n < ins.length - 1 ? ins[n + 1].focus() : lookClose(); } });
   el.addEventListener('click', e => {
@@ -807,6 +888,9 @@ function lookCard(anchor, i) {
 let _at = null;   // { start, kb, items }
 function atItems() {
   const tk = tokens(), out = [];
+  for (const g of refmodGroups()) {
+    out.push({ tag: g.tag, label: g.chipText, name: g.chipSub, kind: g.kind, thumb: '', slot: g.slot, search: g.search });
+  }
   for (const sl of TABS[tab].slots) (S().assets[sl.key] || []).forEach((x, i) => {
     const t = tk[sl.key][i], tag = /^(Picture|Video|Audio)/.test(t) ? `<${t}>` : t;
     out.push({ tag, label: /^</.test(tag) ? tag.slice(1, -1) : tag, name: x.name || '', kind: x.kind, thumb: x.kind === 'audio' ? '' : (x.poster || (x.kind === 'image' ? x.path : '')), slot: sl.label });
@@ -827,7 +911,7 @@ function atUpdate() {
   const m = /@([^\s@<>]{0,20})$/.exec(ta.value.slice(0, pos));
   if (!m) return atClose();
   const q = m[1].toLowerCase(), all = atItems();
-  const items = all.filter(i => !q || (i.label + ' ' + i.name + ' ' + i.slot).toLowerCase().includes(q));
+  const items = all.filter(i => !q || (i.search || (i.label + ' ' + i.name + ' ' + i.slot)).toLowerCase().includes(q));
   if (all.length && !items.length) return atClose();          // 打的字对不上任何素材，就当普通的 @
   const start = pos - m[0].length;
   _at = { start, items, kb: _at && _at.start === start ? Math.min(_at.kb, Math.max(0, items.length - 1)) : 0 };
@@ -886,13 +970,15 @@ function bindComposer() {
 function fillRequest() {
   const s = S(), refs = [];
   TABS[tab].slots.forEach(sl => s.assets[sl.key].forEach(x => refs.push(x.path)));
-  return { prompt: s.prompt.trim(), refs, audio: s.audio };
+  const refmods = isNew() ? (s.refmods || []).filter(x => x.name && +x.strength > 0).map(x => ({ name: x.name, strength: +x.strength, copies: +x.copies || 1 })) : [];
+  return { req: { prompt: s.prompt.trim(), refs, audio: s.audio }, refmods };
 }
 async function previewFill() {
   const s = S();
   if (!s.prompt.trim()) return toast('先写一句提示词', 'err');
-  if (!canFill()) return toast('要先放人物图和参考视频，才会补齐', 'info');
-  const r = await api('/api/expand', { tab, request: fillRequest(), looks: looksOf() });
+  if (!canFill()) return toast('要先放至少一张参考图（或挂一个图片 RefMod），才会补齐', 'info');
+  const f = fillRequest();
+  const r = await api('/api/expand', { tab, request: f.req, looks: looksOf(), refmods: f.refmods });
   openText('补齐后发给 tela 的提示词', r.prompt || '这句提示词已经是六段式，会原样发送。');
 }
 function pickMeta() {
@@ -998,11 +1084,11 @@ function renderInspector() {
       ${s.loras.map((l, i) => `<div class="lora"><div class="lora-top"><b data-lpick="${i}" title="${esc(l.file)}">${l.file ? esc(shortName(l.file)) : '选择 LoRA…'}</b><button class="lmode" data-lmode="${i}" title="LoRA 的挂载方式：自动（4 位量化的主模型用分支，其余由 tela 决定）、融合 fold（并进权重，不占运行时间）、分支 branch（运行时旁路，不重新量化）、仅参考 ref">${LMODE[l.mode || '']}</button><button class="mini-x" data-ldel="${i}">${ic('x', 's')}</button></div>
         <div class="rng"><input type="range" min="-1" max="2" step="0.05" value="${l.strength}" data-lstr="${i}"><output class="num">${(+l.strength).toFixed(2)}</output></div></div>`).join('')}
       <button class="addrow" id="addLora">${ic('plus', 's')}添加 LoRA</button></div>
-    ${isNew() && !T.slots.every(x => x.key !== 'pics') ? `<div class="f"><div class="lb">RefMod<span class="val num">${(s.refmods || []).length || ''}</span></div>
+    ${isNew() ? `<div class="f"><div class="lb">RefMod<span class="val num">${(s.refmods || []).length || ''}</span></div>
       ${(s.refmods || []).map((r, i) => `<div class="lora"><div class="lora-top"><b data-rpick="${i}" title="${esc(r.name)} · 点击换一个">${esc(r.name || '选择 RefMod…')}</b><button class="lmode" data-rcopy="${i}" title="重复几遍：数字越大，这个角色拉得越紧（1–4）">× ${r.copies || 1}</button><button class="mini-x" data-rdel="${i}">${ic('x', 's')}</button></div>
         <div class="rng"><input type="range" min="0" max="1" step="0.05" value="${r.strength}" data-rstr="${i}"><output class="num">${(+r.strength).toFixed(2)}</output></div></div>`).join('')}
-      <div class="row"><button class="addrow" id="addRefmod" style="flex:1">${ic('plus', 's')}挂一个 RefMod</button>${s.assets.pics && s.assets.pics.length ? `<button class="addrow" id="mkRefmod" style="flex:1" title="把左边的${T.slots.find(x => x.key === 'pics').label}编码一次存起来。以后直接挂上就能用，不用每次重新读图">${ic('spark', 's')}人物图存成 RefMod</button>` : ''}</div>
-      <div class="hint">RefMod 是提前编码好的角色 / 物件参考，放在 models/refmods。挂上后提示词里直接描述这个角色就行，不占 &lt;Picture n&gt; 的编号。</div></div>` : ''}</div>`;
+      <div class="row"><button class="addrow" id="addRefmod" style="flex:1">${ic('plus', 's')}挂一个 RefMod</button>${s.assets.pics && s.assets.pics.length ? `<button class="addrow" id="mkRefmod" style="flex:1" title="把左边的${T.slots.find(x => x.key === 'pics').label}编码一次存起来。以后直接挂上就能用，不用每次重新读图">${ic('spark', 's')}参考图存成 RefMod</button>` : ''}</div>
+      <div class="hint">${isRefmodPresent() ? 'RefMod 是提前编码好的角色 / 场景 / 视频 / 音频参考（models/refmods）。挂上后在提示词里直接用 <b>@</b> 或 <b>&lt;Picture n&gt; / &lt;Video n&gt; / &lt;Audio n&gt;</b> 锁定，编号排在普通素材前面。' : 'RefMod 是提前编码好的角色 / 物件参考，放在 models/refmods。挂上后提示词里直接描述这个角色就行。'}</div></div>` : ''}</div>`;
   // —— 画面
   h += `<div class="sec" data-s="pic">`;
   const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
@@ -1099,6 +1185,7 @@ function bindInspector() {
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
     else return;
+    if (d.preset || d.rdel !== undefined || d.rcopy !== undefined) renderAssets();
     save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || d.inp !== undefined) renderAssets();
   });
   box.addEventListener('input', e => {
@@ -1106,7 +1193,11 @@ function bindInspector() {
     if (el.type === 'range') rangeFill(el);
     if (el.id === 'durR') { s.frames = VALID[+el.value]; $('#durVal').innerHTML = `${secs(s.frames / FPS)}<small>${s.frames} 帧</small>`; save(); }
     if (el.dataset.lstr !== undefined) { s.loras[+el.dataset.lstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
-    if (el.dataset.rstr !== undefined) { s.refmods[+el.dataset.rstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
+    if (el.dataset.rstr !== undefined) {
+      const rm = s.refmods[+el.dataset.rstr], prevZero = +rm.strength <= 0;
+      rm.strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save();
+      if (prevZero !== (+rm.strength <= 0)) { renderAssets(); renderComposerBar(); }
+    }
     if (el.id === 'inpD') { inpOf(s).denoise = +el.value; $('#inpDV').textContent = (+el.value).toFixed(2); save(); }
   });
   box.addEventListener('change', e => {
@@ -1193,11 +1284,17 @@ async function pickCkpt(anchor) {
       save(); renderInspector(); renderComposerBar(); } });
 }
 async function pickRefmod(anchor, idx) {
-  const r = await api('/api/refmods'); const L = (r && r.refmods) || [];
-  if (!L.length) return toast('models/refmods 里还没有 RefMod。先放几张人物图，点「人物图存成 RefMod」做一个', 'info', 5200);
+  const L = await refreshRefmods(true);
+  if (!L.length) return toast('models/refmods 里还没有 RefMod。先放几张图，点「参考图存成 RefMod」做一个', 'info', 5200);
   const s = S(); s.refmods = s.refmods || [];
-  popover(anchor, { items: L.map(x => ({ value: x.name, title: x.name, sub: `${x.kb} KB · refmods` })), value: idx === null ? null : s.refmods[idx].name, placeholder: `搜索 ${L.length} 个 RefMod`,
-    onPick: v => { if (idx === null) s.refmods.push({ name: v, strength: 1, copies: 1 }); else s.refmods[idx].name = v; save(); renderInspector(); } });
+  const kindZh = { image: '图', video: '视频', audio: '音频' };
+  const descOf = x => {
+    const ms = (x.members || []).map(m => kindZh[m.kind] || m.kind);
+    const mt = ms.length ? (ms.length > 1 ? `打包(${ms.join('+')})` : ms[0]) : '';
+    return `${x.kb} KB${mt ? ' · ' + mt : ''}${x.description ? ' · ' + x.description.slice(0, 24) : ''}`;
+  };
+  popover(anchor, { items: L.map(x => ({ value: x.name, title: x.name, sub: descOf(x) })), value: idx === null ? null : s.refmods[idx].name, placeholder: `搜索 ${L.length} 个 RefMod`,
+    onPick: v => { if (idx === null) s.refmods.push({ name: v, strength: 1, copies: 1 }); else s.refmods[idx].name = v; save(); renderInspector(); renderAssets(); renderComposerBar(); } });
 }
 async function makeRefmod() {
   const s = S(), pics = (s.assets.pics || []).map(x => x.path); if (!pics.length) return;
@@ -1207,8 +1304,9 @@ async function makeRefmod() {
   toast('正在制作 RefMod…', 'info', 4000);
   const r = await api('/api/refmods/build', { name: name.trim(), refs: pics, size: '1.0mp', concept: 'character' });
   if (!r.ok) return toast(r.error || 'RefMod 没做成', 'err', 8000);
+  if (Array.isArray(r.refmods)) REFMODS = r.refmods;
   s.refmods = s.refmods || []; if (!s.refmods.some(x => x.name === r.refmod.name)) s.refmods.push({ name: r.refmod.name, strength: 1, copies: 1 });
-  save(); renderInspector(); toast(`RefMod 已保存并挂上：${r.refmod.name}`, 'ok', 4200);
+  save(); renderInspector(); renderAssets(); renderComposerBar(); toast(`RefMod 已保存并挂上：${r.refmod.name}`, 'ok', 4200);
 }
 async function pickLora(anchor, idx, pi) {
   await refreshModels(true);
@@ -1276,7 +1374,11 @@ function renderStage() {
       <div class="pane"><div class="pane-label"><i></i>尾帧</div>${l ? `<img class="media" src="${fileUrl(l.path)}">` : emptyHtml('尾帧', '左侧放入（可选）')}</div>`;
     if (res) tl += `<div class="seg-mini"><button data-view="result">${ic('single', 's')}结果</button><button data-view="frames" class="on">${ic('frames', 's')}首尾帧</button></div>`;
   } else {
-    html = res ? mediaPane(res, tab === 'img' ? '图片' : '结果', true) : `<div class="pane">${h && h.status !== 'done' ? errHtml(h) : introHtml()}</div>`;
+    html = res ? mediaPane(res, tab === 'img' ? '图片' : '结果', true)
+      : (h && h.status !== 'done') ? `<div class="pane">${errHtml(h)}</div>`
+      : (STATUS.current && STATUS.current.tab === tab && STATUS.current.has_preview && STATUS.current.preview_seq > 0)
+        ? resultPlaceholder(null, null)
+        : `<div class="pane">${introHtml()}</div>`;
     if (res && tab === 'fl') tl += `<div class="seg-mini"><button data-view="result" class="on">${ic('single', 's')}结果</button><button data-view="frames">${ic('frames', 's')}首尾帧</button></div>`;
   }
   if (res) tl += `<button class="gbtn" id="fullBtn" title="全屏查看">${ic('max', 's')}</button>`;
@@ -1335,15 +1437,27 @@ function bindPlayers(root, guide) {
   });
 }
 const INTRO = {
-  ref: ['把<em>谁</em>换进这段视频？', '放一张人物图、一段参考视频。动作、镜头和声音都跟着原片走。', ['放人物图和参考视频', '写要做什么，或点「模板」', '点「生成」']],
+  ref: ['多图 / 视频参考生成', '放人物图、场景图，或再加一段参考视频；没放参考视频也能按参考图自由生成。', ['放人物图 / 场景图 / 参考视频', '点图片标签可标「场景图」', '写提示词，点「生成」']],
   fl: ['从<em>这一帧</em>，到那一帧', '给出开头和结尾的画面，中间怎么动交给模型。只给一张也可以。', ['放首帧、尾帧，至少一张', '写两帧之间发生什么', '点「生成」']],
   t2v: ['写下来，就能<em>看见</em>', '只用文字生成带声音的视频。想让人物开口，就把台词包起来。', ['写画面、动作和声音', '要说话就点「台词」', '点「生成」']],
   img: ['今天想看<em>什么画面</em>？', '文字生图，也可以放参考图来改图，最高 16MP，一次能出多张。', ['参考图可放可不放', '写画面，选比例和分辨率', '点「生成」']],
 };
+function livePreviewUrl(cur) {
+  return `/api/jobs/preview?id=${encodeURIComponent(cur.id)}&seq=${cur.preview_seq}`;
+}
+function livePreviewBadge(cur) {
+  const step = cur.preview_steps > 0 ? ` · 第 ${cur.preview_step}/${cur.preview_steps} 步` : '';
+  const pct = typeof cur.progress === 'number' ? ` ${Math.round(cur.progress)}%` : '';
+  return `实时预览${step}${pct}`;
+}
 function resultPlaceholder(h, guide) {
   if (h && h.status !== 'done') return `<div class="pane"><div class="pane-label res"><i></i>结果</div>${errHtml(h)}</div>`;
+  const cur = STATUS.current && STATUS.current.tab === tab ? STATUS.current : null;
+  const hasPv = !!(cur && cur.has_preview && cur.preview_seq > 0);
   const m = (guide && guide.meta) || {}, ar = m.width && m.height ? `${m.width}/${m.height}` : '9/16';
-  const inner = `<div class="g-in">${ic('spark', 'l')}<b>成片会出现在这里</b><span>写好提示词，点「生成」</span></div>`;
+  const inner = hasPv
+    ? `<img class="live-pv" id="livePv" src="${livePreviewUrl(cur)}" alt=""><span class="pv-badge" id="livePvBadge">${esc(livePreviewBadge(cur))}</span>`
+    : `<div class="g-in">${ic('spark', 'l')}<b>成片会出现在这里</b><span>写好提示词，点「生成」</span></div>`;
   // 有参考视频时和成片用同一套结构：上面一个量得出大小的盒子，下面留出和裁剪条一样高的空位，占位框就不会出框
   if (guide) return `<div class="pane rpane"><div class="pane-label res"><i></i>结果</div><div class="gbox"><div class="ghost" style="aspect-ratio:${ar};--arn:${m.width && m.height ? m.width / m.height : 9 / 16}">${inner}</div></div><div class="gspace"></div></div>`;
   return `<div class="pane rpane"><div class="pane-label res"><i></i>结果</div><div class="ghost gfill">${inner}</div></div>`;
@@ -1520,7 +1634,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
       refs.push(x.path);
     }));
     if (pr.id === 'remake' && isNew()) {                    // Viggle Remake：参考视频在前当画布，人物图 / RefMod 在后当角色表
-      if (!guideOf() || !(s.assets.pics.length || (s.refmods || []).some(x => x.name))) throw new Error('Viggle Remake 要一段参考视频，加至少一张人物图（或一个 RefMod）');
+      if (!guideOf() || !(s.assets.pics.length || (s.refmods || []).some(x => x.name))) throw new Error('「Viggle Remake」预设要求有参考视频 + 人物图/RefMod；只放场景/图片请把下方采样预设换回「加速 LoRA」或「tela 默认」');
       const isV = p => /\.(mp4|mov|mkv|webm|avi|m4v)(:|$)/i.test(p); refs.sort((a, b) => isV(b) - isV(a));
     }
     if (refs.length) req.refs = refs;
@@ -1624,26 +1738,47 @@ function renderStatus() {
   if (cur) {
     run.classList.remove('hidden');
     const est = cur.stage === '加载模型' || cur.stage === '截取视频' || cur.stage === '脸部模糊' ? null : estimate(cur);
-    let stage = cur.stage, pct = null, eta = '';
-    if (est && cur.render_elapsed) {
-      const f = cur.render_elapsed / est.total;
-      if (stage === '编码' && f > est.enc + 0.02) stage = '采样';
-      if (stage === '采样' && f > est.enc + est.smp + 0.02) stage = '解码';
-      pct = clamp(f, 0.02, 0.97) * 100;
-      const left = est.total - cur.render_elapsed;
-      eta = left > 0 ? `约剩 ${mmss(left)}` : '快好了';
-    } else if (cur.stage === '加载模型') eta = '第一次加载约 25 秒';
+    const hasRealPct = typeof cur.progress === 'number';
+    let stage = cur.stage, pct = hasRealPct ? clamp(cur.progress, 0, 100) : null, eta = '';
+    if (cur.stage === '加载模型') eta = '第一次加载约 25 秒';
     else if (cur.stage === '截取视频') eta = '用 ffmpeg 截取片段';
     else if (cur.stage === '脸部模糊') eta = '逐帧找脸并模糊';
-    else eta = '第一次跑这种设置，暂无预估';
+    else {
+      if (hasRealPct && cur.preview_steps > 0) eta = `第 ${cur.preview_step}/${cur.preview_steps} 步`;
+      if (est && cur.render_elapsed) {
+        const f = cur.render_elapsed / est.total;
+        if (!hasRealPct) {
+          if (stage === '编码' && f > est.enc + 0.02) stage = '采样';
+          if (stage === '采样' && f > est.enc + est.smp + 0.02) stage = '解码';
+          pct = clamp(f, 0.02, 0.97) * 100;
+        }
+        const left = hasRealPct && pct > 3 && cur.render_elapsed ? (cur.render_elapsed * (100 - pct) / pct) : (est.total - cur.render_elapsed);
+        const etaStr = left > 0 ? `约剩 ${mmss(left)}` : '快好了';
+        eta = eta ? `${eta} · ${etaStr}` : etaStr;
+      } else if (!eta) eta = hasRealPct ? (stage || '处理中') : '第一次跑这种设置，暂无预估';
+    }
     const idx = STEPS.indexOf(stage);
-    run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
+    const pvOk = !!(cur.has_preview && cur.preview_seq > 0);
+    const pvSrc = pvOk ? livePreviewUrl(cur) : '';
+    run.innerHTML = `<div class="run-top">${pvOk ? `<button class="run-pv" id="runPvBtn" title="点击主界面切到实时预览"><img src="${pvSrc}" alt=""></button>` : ''}<span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span>${pct != null ? `<span class="pct num">${Math.round(pct)}%</span>` : ''}<span class="grow"></span>
       <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${(STATUS.queue || []).length ? `<button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${(STATUS.queue || []).length + 1}</button>` : ''}</div>
-      <div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct || 30}%"></i></div>
+      <div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct != null ? pct : 30}%"></i></div>
       <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
     $('#runX').onclick = () => cancelJob(cur.id);
     if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
-  } else run.classList.add('hidden');
+    if ($('#runPvBtn')) $('#runPvBtn').onclick = () => { if (cur.tab !== tab) switchTab(cur.tab); sel[cur.tab] = '-'; save(); renderStage(); renderDock(true); };
+    const pvKey = pvOk ? `${cur.id}:${cur.preview_seq}:${Math.round(pct || 0)}` : '';
+    if (pvOk && pvKey !== lastPvKey) {
+      lastPvKey = pvKey;
+      if (cur.tab === tab) {
+        const img = $('#livePv'), badge = $('#livePvBadge');
+        if (img) {
+          if (img.getAttribute('src') !== pvSrc) img.src = pvSrc;
+          if (badge) badge.textContent = livePreviewBadge(cur);
+        } else if (!selItem()) renderStage();
+      }
+    }
+  } else { run.classList.add('hidden'); lastPvKey = ''; }
 
   const curId = cur ? cur.id : null;
   if (curId !== lastCur) {
@@ -1665,7 +1800,7 @@ function renderStatus() {
   const sig = MDM ? [curId, cur && cur.stage ? 1 : 0, st.queue.map(q => q.id).join(','), HIST.length].join('|') : '';
   if (MDM && sig !== MDM.sig) { MDM.sig = sig; renderMdStrip(); }
 }
-const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : ''); };
+const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : '') + (t.async_preview ? 'p' : '') + (t.refmod_present ? 'r' : ''); };
 async function poll() {
   try {
     const was = capsKey(); STATUS = await api('/api/status'); renderStatus();
@@ -2184,7 +2319,7 @@ async function init() {
   $('#bLib2').innerHTML = ic('layers', 's') + '素材库'; $('#bOut').innerHTML = ic('folder', 's') + '输出'; $('#bReset').innerHTML = ic('redo', 's') + '重置';
   $('#dwClose').innerHTML = ic('x');
   renderTabs();
-  try { [CFG, SETTINGS] = await Promise.all([api('/api/config'), api('/api/settings').then(r => r.settings)]); } catch (e) { toast('读取模型列表失败', 'err'); }
+  try { [CFG, SETTINGS] = await Promise.all([api('/api/config'), api('/api/settings').then(r => r.settings), refreshRefmods(true)]); } catch (e) { toast('读取模型列表失败', 'err'); }
   bindAssets(); bindComposer(); bindInspector(); bindDock();
   $('#bLib').onclick = () => openLib(); $('#bLib2').onclick = () => openLib();
   $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings;

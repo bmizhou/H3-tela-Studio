@@ -1346,3 +1346,37 @@ html.theme-dark select.inp option { background:#1c1929; color:#f1edfa; }
 html:not(.theme-dark) .tok.rl-on { color:#0f766e; }
 .acard.rlcard { cursor:pointer; }
 .acard.rlcard:hover { border-color:var(--accent); }
+
+/* ---------------------------------------------------------------- 视频预处理工作台 */
+.prep-nav { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 12px; margin-left:6px; border-radius:999px; border:1px solid var(--line-2); background:var(--card-2); color:var(--text-2); font:600 12.5px var(--zh); cursor:pointer; transition:.15s; flex:none; }
+.prep-nav:hover { color:var(--accent); border-color:var(--accent); background:var(--accent-soft); }
+.prep-modal { width:min(840px, calc(100vw - 24px)); max-height:calc(100vh - 32px); overflow:auto; }
+.prep-top { display:flex; align-items:center; gap:10px; margin-bottom:12px; flex-wrap:wrap; }
+.prep-top .prep-src { flex:1; min-width:220px; height:34px; border-radius:10px; border:1px solid var(--line-2); background:var(--card-2); color:var(--text); padding:0 10px; font-size:12.5px; }
+.prep-top .prep-src option { background:var(--opt-bg, #1c1929); color:var(--opt-fg, #f1edfa); }
+.prep-models { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 11px; border-radius:12px; border:1px solid var(--line); background:var(--soft); margin-bottom:12px; font-size:12px; }
+.prep-badge { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; background:var(--card-2); border:1px solid var(--line); }
+.prep-badge.ok { border-color:color-mix(in srgb, #22c55e 45%, transparent); color:#4ade80; }
+.prep-badge.miss { border-color:color-mix(in srgb, var(--warn) 55%, transparent); color:var(--warn); }
+html:not(.theme-dark) .prep-badge.ok { color:#15803d; }
+.prep-modes { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; margin-bottom:12px; }
+@media (max-width:640px) { .prep-modes { grid-template-columns:1fr; } }
+.prep-mcard { text-align:left; padding:10px 12px; border-radius:12px; border:1px solid var(--line); background:var(--card-2); color:var(--text); cursor:pointer; transition:.15s; }
+.prep-mcard:hover { border-color:var(--accent-line); }
+.prep-mcard.on { border-color:var(--accent); background:var(--accent-soft); }
+.prep-mcard b { display:flex; align-items:center; justify-content:space-between; font-size:13px; margin-bottom:3px; }
+.prep-mcard small { display:block; font-size:11.5px; color:var(--muted); line-height:1.45; }
+.prep-opts { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; padding:10px 12px; border-radius:12px; border:1px solid var(--line); background:var(--soft); margin-bottom:12px; font-size:12px; }
+.prep-opt { display:flex; flex-direction:column; gap:5px; }
+.prep-opt label { display:flex; align-items:center; justify-content:space-between; color:var(--text-2); font-weight:600; }
+.prep-opt input[type=range] { width:100%; accent-color:var(--accent); }
+.prep-opt input[type=number], .prep-opt select { height:28px; border-radius:8px; border:1px solid var(--line-2); background:var(--card-2); color:var(--text); padding:0 8px; font-size:12px; }
+.prep-opt select option { background:var(--opt-bg, #1c1929); color:var(--opt-fg, #f1edfa); }
+.prep-chk { display:flex; align-items:center; gap:6px; cursor:pointer; font-weight:600; color:var(--text-2); padding-top:16px; }
+.prep-pv { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px; }
+.prep-pv-box { border-radius:12px; border:1px solid var(--line); background:var(--soft); overflow:hidden; display:flex; flex-direction:column; }
+.prep-pv-box span { padding:5px 10px; font-size:11.5px; color:var(--muted); border-bottom:1px solid var(--line); }
+.prep-pv-box img, .prep-pv-box video { width:100%; max-height:280px; object-fit:contain; background:#0d0b14; display:block; }
+.prep-prog { margin-top:10px; padding:10px 12px; border-radius:12px; border:1px solid var(--line); background:var(--soft); }
+.prep-bar { height:7px; border-radius:999px; background:var(--card-2); overflow:hidden; margin:6px 0; }
+.prep-bar > i { display:block; height:100%; background:var(--grad); transition:width .2s; }

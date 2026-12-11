@@ -2341,14 +2341,14 @@ function renderThemeBtn() { $('#bTheme').innerHTML = ic(document.documentElement
 
 async function init() {
   loadState();
-  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bFree').innerHTML = ic('zap'); $('#bFree').onclick = e => { e.stopPropagation(); freeMenu(); }; $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
+  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bPrep').innerHTML = ic('spark', 's') + '视频预处理'; $('#bFree').innerHTML = ic('zap'); $('#bFree').onclick = e => { e.stopPropagation(); freeMenu(); }; $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
   $('#bLib2').innerHTML = ic('layers', 's') + '素材库'; $('#bOut').innerHTML = ic('folder', 's') + '输出'; $('#bReset').innerHTML = ic('redo', 's') + '重置';
   $('#dwClose').innerHTML = ic('x');
   renderTabs();
   try { [CFG, SETTINGS] = await Promise.all([api('/api/config'), api('/api/settings').then(r => r.settings), refreshRefmods(true)]); } catch (e) { toast('读取模型列表失败', 'err'); }
   bindAssets(); bindComposer(); bindInspector(); bindDock();
   $('#bLib').onclick = () => openLib(); $('#bLib2').onclick = () => openLib();
-  $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings;
+  $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings; $('#bPrep').onclick = openPreprocessModal;
   $('#status').onclick = statusMenu;
   $('#bOut').onclick = () => api('/api/open_dir', { dir: 'outputs' });
   $('#bReset').onclick = () => { if (sheetKey === 'model') return refreshModels(); const s = S(), d = DEF(tab); ST[tab] = Object.assign(d, { assets: s.assets, prompt: s.prompt, neg: s.neg, showNeg: s.showNeg }); save(); renderInspector(); renderComposerBar(); toast('本页参数已恢复默认', 'info'); };
@@ -3013,4 +3013,251 @@ function modelBox(title, why, how, links = true) {
     if (e.target === el || e.target.closest('[data-k]')) el.remove();
   };
   document.body.appendChild(el);
+}
+
+// ================================================================== 独立视频预处理工作台
+const PREP_MODES = [
+  { id: 'face_blur', name: '1 · 仅脸部模糊', desc: '逐帧找最大脸并做羽化高斯模糊（复用内置 YuNet，零显存最快）。' },
+  { id: 'face_blur_landmarks', name: '2 · 脸部模糊 + 眉眼/嘴唇关键点', desc: '类似 crush 示例：模糊面部/头发抹掉身份特征，保留紫色眉眼折线与眼嘴关键点。' },
+  { id: 'seg_pose', name: '3 · 人像分割涂色 + 全身姿态骨架', desc: '类似 Full-Body 示例：红发/绿脸/蓝身语义色块 + 全身骨架、手部与嘴型关键点。' },
+  { id: 'pose_only', name: '4 · 纯黑底全身姿态骨架', desc: '黑底彩色骨骼与面部/手部关键点，可直接配合 ControlNet 使用。' },
+];
+let _prepCfg = {
+  mode: 'face_blur_landmarks', blur_level: '3', blur_hair: true, mask_alpha: 0.78,
+  draw_brow_line: true, draw_face_dots: true, draw_hands: true, start: '', end: '', t_sec: 0,
+};
+async function openPreprocessModal() {
+  const el = document.createElement('div');
+  el.className = 'ask';
+  el.innerHTML = `<div class="ask-box prep-modal" role="dialog" aria-modal="true">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+      <h3 style="margin:0">视频预处理工作台（CPU 零显存）</h3>
+      <button class="ibtn" data-px="1" title="关闭">${ic('x')}</button>
+    </div>
+    <div class="prep-top">
+      <select class="prep-src" id="prepSrc"></select>
+      <button class="gbtn" id="prepUp">${ic('upload', 's')}上传本地视频</button>
+      <input type="file" id="prepFile" accept="video/*" hidden>
+    </div>
+    <div class="prep-models" id="prepModels">正在检查预处理模型…</div>
+    <div class="prep-modes" id="prepModes"></div>
+    <div class="prep-opts" id="prepOpts"></div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button class="gbtn" id="prepPvBtn">${ic('image', 's')}单帧预览</button>
+      <button class="gbtn ask-ok" id="prepRunBtn">${ic('spark', 's')}开始预处理整段视频</button>
+      <button class="gbtn hidden" id="prepCanBtn">取消</button>
+      <span class="hint" id="prepHint" style="margin:0">提示词里不要写“蒙版/骨架/模糊”，正常描述目标人物即可。</span>
+    </div>
+    <div id="prepProg"></div>
+    <div id="prepOut"></div>
+  </div>`;
+  document.body.appendChild(el);
+
+  let closed = false, pollT = null, videos = [], curPath = '';
+  const g0 = guideOf('ref'); if (g0 && g0.path) curPath = g0.path;
+  const close = () => { closed = true; clearInterval(pollT); el.remove(); };
+  el.onclick = e => { if (e.target === el || e.target.closest('[data-px]')) close(); };
+
+  let stData = { models: {}, modes: {}, job: null, download: null };
+  const loadSources = async (pickPath) => {
+    const r = await api('/api/inputs').catch(() => ({ items: [] }));
+    videos = (r.items || []).filter(x => x.kind === 'video');
+    if (pickPath) curPath = pickPath;
+    if (!curPath || !videos.some(v => v.path === curPath)) curPath = videos[0] ? videos[0].path : '';
+    const sel = $('#prepSrc', el);
+    sel.innerHTML = videos.length
+      ? videos.map(v => `<option value="${esc(v.path)}" ${v.path === curPath ? 'selected' : ''}>${esc(v.name)}${v.meta && v.meta.duration ? ` (${v.meta.duration.toFixed(1)}s)` : ''}</option>`).join('')
+      : '<option value="">素材库暂无视频，请点击右侧上传</option>';
+    sel.onchange = () => { curPath = sel.value; _prepCfg.t_sec = 0; renderOpts(); };
+  };
+
+  const renderModels = () => {
+    const ms = stData.models || {}, dl = stData.download;
+    const miss = Object.values(ms).filter(m => !m.exists && m.can_download);
+    const badges = Object.values(ms).map(m =>
+      `<span class="prep-badge ${m.exists ? 'ok' : 'miss'}">${m.exists ? '✓' : '!'} ${esc(m.name)} (${m.size_mb} MB)</span>`
+    ).join('');
+    let dlHtml = '';
+    if (dl && dl.state === 'running') {
+      const pct = dl.total ? Math.round(dl.got * 100 / dl.total) : 0;
+      dlHtml = `<span style="margin-left:auto;color:var(--accent)">正在下载 ${esc(dl.model || dl.key)} ${pct ? pct + '%' : ''}…</span>`;
+    } else if (dl && dl.state === 'error') {
+      dlHtml = `<span style="margin-left:auto;color:var(--warn)">下载失败：${esc(dl.error || '未知错误')}</span><button class="gbtn ask-ok" id="prepDlBtn" style="height:26px;padding:0 10px;font-size:12px">重试下载</button>`;
+    } else if (miss.length) {
+      dlHtml = `<button class="gbtn ask-ok" id="prepDlBtn" style="height:26px;padding:0 10px;margin-left:auto;font-size:12px">一键下载缺失模型</button>`;
+    }
+    $('#prepModels', el).innerHTML = badges + dlHtml;
+    const dlBtn = $('#prepDlBtn', el);
+    if (dlBtn) dlBtn.onclick = async () => {
+      const r = await api('/api/preprocess/download', { key: 'all' }).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok) return toast(r.error || '启动下载失败', 'err');
+      toast('开始后台下载预处理模型…', 'info');
+      refreshStatus();
+    };
+  };
+
+  const renderModes = () => {
+    const readyMap = stData.modes || {};
+    $('#prepModes', el).innerHTML = PREP_MODES.map(m => {
+      const ok = readyMap[m.id];
+      return `<button class="prep-mcard ${_prepCfg.mode === m.id ? 'on' : ''}" data-pm="${m.id}">
+        <b><span>${esc(m.name)}</span><span class="prep-badge ${ok ? 'ok' : 'miss'}" style="font-weight:500;font-size:11px">${ok ? '可用' : '缺模型'}</span></b>
+        <small>${esc(m.desc)}</small></button>`;
+    }).join('');
+    el.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => { _prepCfg.mode = b.dataset.pm; renderModes(); renderOpts(); });
+  };
+
+  const renderOpts = () => {
+    const m = _prepCfg.mode, v = videos.find(x => x.path === curPath), dur = (v && v.meta && v.meta.duration) ? v.meta.duration : 15;
+    let html = '';
+    if (m === 'face_blur' || m === 'face_blur_landmarks') {
+      html += `<div class="prep-opt"><label>模糊强度</label><select id="poBlur">
+        <option value="auto" ${_prepCfg.blur_level === 'auto' ? 'selected' : ''}>自动</option>
+        ${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${String(_prepCfg.blur_level) === String(n) ? 'selected' : ''}>${n} 档（越大约糊）</option>`).join('')}
+      </select></div>`;
+    }
+    if (m === 'face_blur_landmarks') {
+      html += `<label class="prep-chk"><input type="checkbox" id="poHair" ${_prepCfg.blur_hair ? 'checked' : ''}>同时模糊头发</label>
+        <label class="prep-chk"><input type="checkbox" id="poBrow" ${_prepCfg.draw_brow_line ? 'checked' : ''}>画紫色眉眼折线</label>
+        <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>画眼/嘴关键点</label>`;
+    }
+    if (m === 'seg_pose') {
+      html += `<div class="prep-opt"><label>蒙版不透明度 <span class="num">${Math.round(_prepCfg.mask_alpha * 100)}%</span></label>
+        <input type="range" id="poAlpha" min="0.3" max="1" step="0.05" value="${_prepCfg.mask_alpha}"></div>`;
+    }
+    if (m === 'seg_pose' || m === 'pose_only') {
+      html += `<label class="prep-chk"><input type="checkbox" id="poHands" ${_prepCfg.draw_hands ? 'checked' : ''}>绘制手部骨架</label>
+        <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>绘制面部/嘴唇点</label>`;
+    }
+    html += `<div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
+        <input type="range" id="poTime" min="0" max="${Math.max(0.5, dur - 0.1).toFixed(1)}" step="0.1" value="${Math.min(dur, +_prepCfg.t_sec || 0)}"></div>
+      <div class="prep-opt"><label>截取起始 (秒，可留空)</label><input type="number" id="poStart" min="0" step="0.1" value="${esc(_prepCfg.start)}" placeholder="0"></div>
+      <div class="prep-opt"><label>截取结束 (秒，可留空)</label><input type="number" id="poEnd" min="0" step="0.1" value="${esc(_prepCfg.end)}" placeholder="整段"></div>`;
+    $('#prepOpts', el).innerHTML = html;
+    const paint = n => {
+      if (!n) return;
+      const mn = +n.min || 0, mx = +n.max || 1, v = +n.value || 0;
+      n.style.setProperty('--p', (mx > mn ? Math.max(0, Math.min(100, (v - mn) / (mx - mn) * 100)) : 0) + '%');
+    };
+    paint($('#poAlpha', el));
+    paint($('#poTime', el));
+    const bind = (id, fn) => { const n = $(id, el); if (n) n.onchange = n.oninput = () => { paint(n); fn(n); }; };
+    bind('#poBlur', n => { _prepCfg.blur_level = n.value; });
+    bind('#poHair', n => { _prepCfg.blur_hair = n.checked; });
+    bind('#poBrow', n => { _prepCfg.draw_brow_line = n.checked; });
+    bind('#poDots', n => { _prepCfg.draw_face_dots = n.checked; });
+    bind('#poHands', n => { _prepCfg.draw_hands = n.checked; });
+    bind('#poAlpha', n => { _prepCfg.mask_alpha = +n.value; n.previousElementSibling.querySelector('.num').textContent = Math.round(_prepCfg.mask_alpha * 100) + '%'; });
+    bind('#poTime', n => { _prepCfg.t_sec = +n.value; n.previousElementSibling.querySelector('.num').textContent = _prepCfg.t_sec.toFixed(1) + 's'; });
+    bind('#poStart', n => { _prepCfg.start = n.value; });
+    bind('#poEnd', n => { _prepCfg.end = n.value; });
+  };
+
+  let lastDoneJobId = '';
+  const renderJob = () => {
+    const j = stData.job, running = j && j.state === 'running';
+    $('#prepRunBtn', el).disabled = !!running;
+    $('#prepCanBtn', el).classList.toggle('hidden', !running);
+    if (!j || !j.id) { $('#prepProg', el).innerHTML = ''; return; }
+    const pct = j.total ? Math.min(100, Math.round(j.done * 100 / j.total)) : (running ? 10 : 100);
+    $('#prepProg', el).innerHTML = `<div class="prep-prog">
+      <div style="display:flex;justify-content:space-between;font-size:12px">
+        <b>${running ? '正在预处理…' : (j.state === 'done' ? '预处理完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '预处理失败'))}</b>
+        <span class="num">${esc(j.message || '')}</span>
+      </div>
+      <div class="prep-bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+    if (j.state === 'done' && j.asset && j.id !== lastDoneJobId) {
+      lastDoneJobId = j.id;
+      loadSources(j.asset.path);
+      $('#prepOut', el).innerHTML = `<div class="prep-pv">
+        <div class="prep-pv-box" style="grid-column:1 / -1">
+          <span>输出成片 · ${esc(j.asset.name)}</span>
+          <video src="${fileUrl(j.asset.path)}" controls autoplay loop></video>
+          <div style="display:flex;gap:8px;padding:8px 10px;align-items:center">
+            <button class="gbtn ask-ok" id="prepUseRef" style="height:30px;padding:0 12px;font-size:12px">一键设为人物替换参考视频</button>
+            <span class="hint" style="margin:0">提示词里直接描述目标人物与动作，不要写“模糊/骨架/蒙版”。</span>
+          </div>
+        </div>
+      </div>`;
+      const useBtn = $('#prepUseRef', el);
+      if (useBtn) useBtn.onclick = () => {
+        ST.ref.assets.video = [{ ...j.asset }];
+        if (tab !== 'ref') switchTab('ref'); else { renderAssets(); renderComposerBar(); }
+        save();
+        toast('已设为「人物替换」参考视频 <Video 1>', 'ok');
+        close();
+      };
+    }
+  };
+
+  const refreshStatus = async () => {
+    if (closed) return;
+    let r = null, errMsg = '';
+    try {
+      r = await api('/api/preprocess/status');
+    } catch (e) {
+      errMsg = e && e.message ? e.message : '请求失败';
+    }
+    if (closed) return;
+    if (!r || !r.ok) {
+      const why = (r && r.error) || errMsg || '无响应';
+      $('#prepModels', el).innerHTML = `<span class="prep-badge miss">无法连接预处理接口（${esc(why)}）— 如果刚更新了代码，请重启工作台服务</span>
+        <button class="gbtn" id="prepRetryBtn" style="height:26px;padding:0 10px;margin-left:auto;font-size:12px">重试</button>`;
+      const rb = $('#prepRetryBtn', el);
+      if (rb) rb.onclick = refreshStatus;
+      return;
+    }
+    stData = r;
+    renderModels();
+    renderModes();
+    renderJob();
+  };
+
+  $('#prepUp', el).onclick = () => $('#prepFile', el).click();
+  $('#prepFile', el).onchange = async e => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    toast('正在上传视频到素材库…', 'info');
+    try {
+      const up = await fetch('/api/upload', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f }).then(x => x.json());
+      if (!up.ok) return toast(up.error || '上传失败', 'err');
+      await loadSources(up.path);
+      renderOpts();
+      toast('已上传并选中：' + up.name, 'ok');
+    } catch (err) { toast('上传失败：' + err.message, 'err'); }
+  };
+
+  $('#prepPvBtn', el).onclick = async () => {
+    if (!curPath) return toast('请先选择或上传一段视频', 'err');
+    if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
+    toast('正在提取单帧预览…', 'info', 4000);
+    try {
+      const r = await api('/api/preprocess/preview', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg, t_sec: _prepCfg.t_sec });
+      if (!r.ok) return toast(r.error || '预览失败', 'err');
+      const inf = r.info || {};
+      $('#prepOut', el).innerHTML = `<div class="prep-pv">
+        <div class="prep-pv-box"><span>原画面 (${(+_prepCfg.t_sec || 0).toFixed(1)}s)</span><img src="${r.orig_url}"></div>
+        <div class="prep-pv-box"><span>预处理效果 · ${inf.ms || 0} ms · ${inf.face ? '已识别面部' : (inf.person ? '已识别人体' : '未检出主体')}</span><img src="${r.proc_url}"></div>
+      </div>`;
+    } catch (err) { toast('预览失败：' + err.message, 'err'); }
+  };
+
+  $('#prepRunBtn', el).onclick = async () => {
+    if (!curPath) return toast('请先选择或上传一段视频', 'err');
+    if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
+    const r = await api('/api/preprocess/run', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg }).catch(e => ({ ok: false, error: e.message }));
+    if (!r.ok) return toast(r.error || '启动失败', 'err');
+    refreshStatus();
+  };
+  $('#prepCanBtn', el).onclick = () => api('/api/preprocess/cancel', {}).then(() => refreshStatus());
+
+  renderModes();
+  renderOpts();
+  await loadSources();
+  await refreshStatus();
+  renderOpts();
+  pollT = setInterval(() => {
+    if ((stData.job && stData.job.state === 'running') || (stData.download && stData.download.state === 'running')) refreshStatus();
+  }, 800);
 }

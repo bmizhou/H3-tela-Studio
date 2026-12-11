@@ -1520,6 +1520,9 @@ def blur_ref(video, setting, jid):
 
 CHAINS = {}          # 一次分镜 md 的各块成片：{chain_id: {块序号: 成片路径}}
 RELAYS = {}          # 一次长片接力的各段成片：{relay_id: {段序号: {"out", "width", "height", "overlap"}}}
+PREPROCESS_LOCK = threading.Lock()
+PREPROCESS_JOB = {}
+PREPROCESS_DL = {}
 
 
 def merge_videos(files, out):
@@ -2723,6 +2726,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
         if path == "/api/update":
             return self.send_json(UPDATER.snapshot())
+        if path == "/api/preprocess/status":
+            import video_preprocess
+            with PREPROCESS_LOCK:
+                job_snap = dict(PREPROCESS_JOB) if PREPROCESS_JOB else None
+                dl_snap = dict(PREPROCESS_DL) if PREPROCESS_DL else None
+            return self.send_json({"ok": True, **video_preprocess.model_status(), "job": job_snap, "download": dl_snap})
         if path == "/api/status":
             return self.send_json(self.status())
         if path == "/api/jobs/preview":
@@ -3009,6 +3018,100 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.send_json({"ok": False, "error": str(e)}, 500)
         return self.send_json({"ok": True, "path": out, "stats": st})
+
+    def post_api_preprocess_download(self):
+        import video_preprocess
+        body = self.read_json()
+        key = str(body.get("key") or "all")
+        with PREPROCESS_LOCK:
+            if PREPROCESS_DL and PREPROCESS_DL.get("state") == "running":
+                return self.send_json({"ok": False, "error": "正在下载预处理模型，请稍候"}, 409)
+            PREPROCESS_DL.clear()
+            PREPROCESS_DL.update({"state": "running", "key": key, "model": "", "got": 0, "total": 0, "error": ""})
+
+        def _worker():
+            try:
+                def on_prog(k, name, got, total):
+                    with PREPROCESS_LOCK:
+                        PREPROCESS_DL.update({"key": k, "model": name, "got": got, "total": total})
+                video_preprocess.download_model(key, progress_cb=on_prog)
+                with PREPROCESS_LOCK:
+                    PREPROCESS_DL.update({"state": "done"})
+            except Exception as e:
+                with PREPROCESS_LOCK:
+                    PREPROCESS_DL.update({"state": "error", "error": str(e)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.send_json({"ok": True})
+
+    def post_api_preprocess_preview(self):
+        import video_preprocess
+        body = self.read_json()
+        p = safe_file(body.get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "请选择有效视频"}, 404)
+        mode = str(body.get("mode") or "face_blur_landmarks")
+        opts = body.get("opts") if isinstance(body.get("opts"), dict) else {}
+        t_sec = float(body.get("t_sec") or 0.0)
+        res = video_preprocess.preview_frame(p, mode, opts, t_sec, probe(p), CACHE)
+        return self.send_json({
+            "ok": True,
+            "orig_url": "/file?path=" + urllib.parse.quote(res["orig"]),
+            "proc_url": "/file?path=" + urllib.parse.quote(res["proc"]),
+            "info": res["info"],
+        })
+
+    def post_api_preprocess_run(self):
+        import video_preprocess
+        body = self.read_json()
+        p = safe_file(body.get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "请选择有效视频"}, 404)
+        mode = str(body.get("mode") or "face_blur_landmarks")
+        opts = body.get("opts") if isinstance(body.get("opts"), dict) else {}
+        with PREPROCESS_LOCK:
+            if PREPROCESS_JOB and PREPROCESS_JOB.get("state") == "running":
+                return self.send_json({"ok": False, "error": "已有视频正在预处理，请等待完成或先取消"}, 409)
+            jid = uuid.uuid4().hex[:8]
+            out_name = f"prep_{mode}_{time.strftime('%Y%m%d_%H%M%S')}_{jid}.mp4"
+            out_path = INPUTS / out_name
+            PREPROCESS_JOB.clear()
+            PREPROCESS_JOB.update({
+                "id": jid, "state": "running", "mode": mode, "src": p, "out": str(out_path),
+                "done": 0, "total": 0, "message": "准备中…", "cancel": False, "error": "", "asset": None,
+            })
+
+        def _worker():
+            try:
+                meta = probe(p)
+                def on_prog(done, total, msg):
+                    with PREPROCESS_LOCK:
+                        PREPROCESS_JOB.update({"done": done, "total": total, "message": msg})
+                def is_cancelled():
+                    with PREPROCESS_LOCK:
+                        return bool(PREPROCESS_JOB.get("cancel"))
+                st = video_preprocess.process_video(p, out_path, mode, opts, meta, progress_cb=on_prog, cancel_check=is_cancelled)
+                disp = f"预处理_{mode}_{Path(p).stem}.mp4"
+                asset = register_input(out_path, disp, "video", origin="preprocess")
+                with PREPROCESS_LOCK:
+                    PREPROCESS_JOB.update({
+                        "state": "done", "done": st.get("frames", 0), "total": st.get("frames", 0),
+                        "message": f"完成（{st.get('frames', 0)} 帧，耗时 {st.get('elapsed', 0)} 秒）",
+                        "asset": asset, "stats": st,
+                    })
+            except Exception as e:
+                with PREPROCESS_LOCK:
+                    st_name = "cancelled" if PREPROCESS_JOB.get("cancel") else "error"
+                    PREPROCESS_JOB.update({"state": st_name, "error": str(e), "message": str(e)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.send_json({"ok": True, "id": jid})
+
+    def post_api_preprocess_cancel(self):
+        with PREPROCESS_LOCK:
+            if PREPROCESS_JOB and PREPROCESS_JOB.get("state") == "running":
+                PREPROCESS_JOB["cancel"] = True
+        return self.send_json({"ok": True})
 
     def post_api_open_url(self):
         """用系统浏览器打开模型下载页。只开名单里的地址。"""

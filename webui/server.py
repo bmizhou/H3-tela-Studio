@@ -1296,11 +1296,20 @@ class TelaServe:
             if self.opts[2] in ("int8", "int4"):
                 cmd += ["--quant", f"vae-video-dec={self.opts[2]}"]
             env = dict(os.environ, NO_COLOR="1")
+            if os.name == "nt":
+                for ek in ("TEMP", "TMP", "TMPDIR"):
+                    ev = env.get(ek) or ""
+                    if ev and not _is_ascii(ev):
+                        env[ek] = ascii_path(ev)
             if te_tag:
                 # 换了文本编码器：tela 的缓存另放一处，免得用到默认编码器算过的结果
                 tc = CACHE / f"tela-te-{te_tag}"
                 tc.mkdir(parents=True, exist_ok=True)
                 env["TELA_CACHE"] = ascii_path(tc)
+            elif os.name == "nt" and not env.get("TELA_CACHE") and not _is_ascii(os.environ.get("USERPROFILE") or ""):
+                tc0 = CACHE / "tela-default"
+                tc0.mkdir(parents=True, exist_ok=True)
+                env["TELA_CACHE"] = ascii_path(tc0)
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -1327,7 +1336,7 @@ class TelaServe:
             kill_stale_tela(SETTINGS["tela_port"], quiet=True)
             try:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, cwd=str(TELA_HOME),
+                                             stdin=subprocess.DEVNULL, cwd=ascii_path(TELA_HOME),
                                              env=env, creationflags=NOFLAGS)
                 bind_child(self.proc)
             except Exception as e:
@@ -1351,6 +1360,8 @@ class TelaServe:
                     else:
                         zh, raw = tela_errors.explain_tail(list(self.log)[-8:])
                         self.error = tela_fail_hint(tail) or (f"tela 启动失败：{zh}" + (f"（原文：{raw[-300:]}）" if raw else ""))
+                        if "代码页" in (zh + raw) or "unicode" in (zh + raw).lower():
+                            log(f"代码页诊断：tela={tela_exe()} · models={models_dir()} · home={TELA_HOME}")
                 return False
             if self.fetch_health().get("ready"):
                 with self.lock:
@@ -2314,7 +2325,9 @@ def run_job(job):
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
+    reused_tela = True
     if not TELA.alive() or TELA.profile != want or TELA.state != "ready" or getattr(TELA, "spark", "on") != spark_now or getattr(TELA, "opts", tela_opts()) != tela_opts():
+        reused_tela = False
         job["stage"] = "加载模型"
         log("加载模型 " + Path(prof["checkpoint"]).name + "".join(f" + {Path(l['file']).name}:{l['strength']}" for l in prof["loras"]))
         if Path(prof["checkpoint"]).name in bad_ckpts() or ckpt_unreadable(prof["checkpoint"]):
@@ -2322,6 +2335,14 @@ def run_job(job):
         if not TELA.start(prof["checkpoint"], prof["loras"]):
             te = tela_opts()[0]
             raise RuntimeError((TELA.error or "tela 启动失败") + (f"。现在用的是自选文本编码器 {te}，可能是它加载不了，请在设置里换回默认" if te else ""))
+    rl = job.get("relay")
+    if reused_tela and isinstance(rl, dict) and int(rl.get("index") or 0) > 0:
+        job["stage"] = "清理显存"
+        res_free = TELA.post("/free", {}, timeout=60)
+        if res_free.get("ok"):
+            log(f"长片接力 第 {int(rl.get('index') or 0) + 1}/{rl.get('total') or '?'} 段：已先清理上一段残留显存")
+        else:
+            log(f"长片接力：段间清理显存未成功（{res_free.get('error') or '未知原因'}），继续尝试生成")
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if job.get("expand"):
@@ -2361,7 +2382,11 @@ def run_job(job):
     job["log_start"] = TELA.log_seq
     ext = ".png" if job["tab"] == "img" else ".mp4"
     out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}{ext}"
-    req["out"] = str(out)
+    caps = tela_caps()
+    async_tmp = CACHE / f"tela_out_{job['id'][:10]}{ext}" if (ext == ".mp4" and caps.get("async_preview") and caps.get("allow_local_paths")) else None
+    if async_tmp is not None:
+        async_tmp.unlink(missing_ok=True)
+    req["out"] = str(async_tmp or out)
     if ext == ".mp4" and "crf" not in req:
         # 要裁尾巴的：tela 先无损出片，裁的时候按设置的 CRF 只压这一遍；不用裁的：tela 直接按设置的 CRF 出片
         req["crf"] = 0 if job.get("cut") else out_crf()
@@ -2374,13 +2399,24 @@ def run_job(job):
         job.pop("tela_video_id", None)
         res = _run_render(job, req, ext)
     if job.get("cancel"):
+        if async_tmp is not None:
+            async_tmp.unlink(missing_ok=True)
         raise RuntimeError("已取消")
     if not res.get("ok"):
+        if async_tmp is not None:
+            async_tmp.unlink(missing_ok=True)
         err = res.get("error") or "tela 返回失败"
         te = getattr(TELA, "opts", ("",))[0]
         if te and re.search(r"text|encoder|qwen|tokeniz|embed|shape|tensor|safetensors|missing|not found", err, re.I):
             err += f"。现在用的是自选文本编码器 {te}，多半是它加载不了，请在设置里换回默认"
         raise RuntimeError(err)
+    if async_tmp is not None and async_tmp.is_file():
+        # 旧版 tela /v1/videos 的 ArtifactFile 会在退出或过期时删除 spec.out；先生成到 cache 再原子移进 outputs
+        try:
+            os.replace(async_tmp, out)
+        except OSError:
+            shutil.move(str(async_tmp), str(out))
+    req["out"] = str(out)
     job["result"] = res
     if out.exists():
         job["stage"] = "收尾"

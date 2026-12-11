@@ -207,7 +207,7 @@ _TABLE = [
     (r"budget out of range|missing numeric amount before unit", "显存预算填错了（应该是 12gb 这样的写法）。到 设置 → 显存预算 重新选。"),
     (r"missing value for --|Argument not found|must be auto, off, or a positive multiple of 64|a preset cannot name a preset",
      "tela 的启动参数写错了。到 设置 把「额外参数」清空再试。"),
-    (r"serve: (listen|socket|WSAStartup)|invalid IPv4 listen|listen port must be|--port must be",
+    (r"serve: (failed to bind|socket|WSAStartup)|invalid IPv4 listen|listen port must be|--port must be",
      "tela 的端口打不开：可能已经有一个 tela 在运行，或者被安全软件拦了。把工作台完全关掉再打开；还不行就重启电脑。"),
     # ---- 显卡驱动
     (r"missing CUDA driver symbol|Heap: cannot load|nvcuda|cudart|cublas|CUDA_ERROR_NO_DEVICE|no CUDA|CUDA driver|Architecture Mismatch",
@@ -259,9 +259,11 @@ def explain(text):
 def explain_tail(lines):
     """tela 退出前的最后几行日志里，从后往前找第一条认得出的报错。(中文, 原文)；都认不出就拿最后一条像报错的。"""
     lines = [x.strip() for x in lines if x and x.strip()]
-    real = [x for x in lines if not re.search(r"^\[tela:perf\]|event=|_mib=|^cache |^text_encoder prefix", x)] or lines
+    real = [x for x in lines if not re.search(r"^(?:\$\s|\[tela:perf\]|cache\b|text_encoder prefix|tela serve: listening on\b|model\s+\w+=)|event=|_mib=", x)] or lines
     for x in reversed(real):
         zh, raw = explain(x)
         if raw and "还不认识" not in zh:
             return zh, raw
+        if not raw and re.match(r"^(?:tela|error|fatal)[:：]", x, re.I):
+            return zh, x
     return explain(real[-1]) if real else ("", "")

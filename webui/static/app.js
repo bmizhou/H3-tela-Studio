@@ -1957,7 +1957,7 @@ function estimate(job) {
   if (same.length) total = same.slice(0, 5).reduce((a, h) => a + dur(h), 0) / Math.min(5, same.length);
   else {
     const rate = done.slice(0, 5).reduce((a, h) => a + dur(h) / Math.max(1, h.result.frames || 1), 0) / Math.min(5, done.length);
-    total = rate * (job.frames || 56);
+    total = rate * (job.tab === 'img' ? 1 : (job.frames || 56));
   }
   const ref = (same[0] || done[0]).result;
   const w = ref.wall_ms || 1;
@@ -2380,56 +2380,32 @@ function updDot() { $('#bSet').classList.toggle('has-upd', !!UPD && ['available'
 function renderUpd() {
   updDot();
   const box = $('#updBox'), u = UPD; if (box) box.hidden = !u; if (!box || !u) return;
-  const st = u.state, pct = u.total ? Math.min(100, Math.round(u.received / u.total * 100)) : 0;
+  const st = u.state;
   const btn = st === 'checking' ? `<button class="gbtn" disabled>正在检查…</button>`
-    : st === 'available' ? `<button class="gen upd-go" data-upd="download">${ic('download', 's')}下载更新 · ${mbOf(u.total)}</button>`
-    : st === 'paused' ? `<button class="gen upd-go" data-upd="download">继续下载 · ${pct}%</button>`
-    : st === 'downloading' ? `<button class="gbtn" data-upd="pause">暂停</button>`
-    : st === 'ready' ? `<button class="gen upd-go" data-upd="install" ${u.can_install ? '' : 'disabled title="找不到启动器 exe，没法自动安装"'}>${ic('redo', 's')}更新并重启</button>`
-    : st === 'installing' ? `<button class="gbtn" disabled>正在安装…</button>`
-    : `<button class="gbtn" data-upd="check">${ic('redo', 's')}检查更新</button>`;
-  const news = u.version && ['available', 'paused', 'downloading', 'ready', 'installing'].includes(st);
-  box.className = 'upd ' + st;
-  box.innerHTML = `<div class="upd-head"><div class="upd-t"><b>软件更新</b><span>当前 v${esc(vs(u.current))}${news ? `<i>→</i><em>v${esc(vs(u.version))}</em>` : ''}</span></div><span class="grow"></span>${btn}</div>
-    <div class="upd-msg">${esc(u.message || '')}${st === 'downloading' ? ` · ${mbOf(u.received)} / ${mbOf(u.total)}` : ''}${u.patch && news ? ' · 小补丁包' : ''}</div>
-    ${st === 'downloading' || st === 'paused' ? `<div class="upd-bar"><i style="width:${pct}%"></i></div>` : ''}
+    : `<button class="gbtn" data-upd="check">${ic('redo', 's')}检查上游版本</button>`;
+  const news = u.version && u.version !== u.current && ['available', 'paused', 'downloading', 'ready', 'installing'].includes(st);
+  box.className = 'upd ' + (news ? 'available' : st);
+  box.innerHTML = `<div class="upd-head"><div class="upd-t"><b>上游版本</b><span>当前 v${esc(vs(u.current))}${news ? `<i>→</i><em>上游最新 v${esc(vs(u.version))}</em>` : ''}</span></div><span class="grow"></span>${btn}</div>
+    <div class="upd-msg">${esc(news ? `上游已发布 v${vs(u.version)}，可通过 Git 同步合并上游修改。` : (u.message || ''))}</div>
     ${news && u.notes ? `<div class="upd-notes">${u.date ? `<b>${esc(u.date)}</b>` : ''}${esc(u.notes)}</div>` : ''}
-    ${u.failure && ['error', 'downloading', 'paused'].includes(st) ? `<div class="upd-fail">${esc(u.failure)}</div>` : ''}
-    <div class="upd-foot"><a data-upd="local">从本地更新包安装</a><span>只更新程序文件，模型、素材、成片和设置都不动</span><input type="file" id="updFile" accept=".zip" hidden></div>`;
+    ${u.failure && st === 'error' ? `<div class="upd-fail">${esc(u.failure)}</div>` : ''}
+    <div class="upd-foot"><span>仅用于查看上游最新版本提醒，已禁用直接下载与覆盖更新（请通过 Git 合并上游修改）</span></div>`;
 }
 async function updFetch() { try { const r = await api('/api/update'); UPD = r && r.state ? r : null; renderUpd(); } catch (e) {} return UPD; }
 function updWatch() {
   clearInterval(_updT);
   _updT = setInterval(async () => {
     await updFetch();
-    if (!UPD || !['checking', 'downloading'].includes(UPD.state)) clearInterval(_updT);
+    if (!UPD || UPD.state !== 'checking') clearInterval(_updT);
   }, 600);
-}
-async function updInstall() {
-  if (!await askBox(`更新到 v${vs(UPD.version)}`, { sub: '程序会关闭，装好后自动重新打开，大约十几秒。没保存的提示词请先留意一下。', ok: '更新并重启' })) return;
-  const from = UPD.current, r = await api('/api/update/install', {});
-  if (r.ok === false) return toast(r.error || '没能开始安装', 'err', 4200);
-  const ov = document.createElement('div'); ov.className = 'upd-over'; ov.innerHTML = `<div><i></i><b>正在安装更新</b><span>装好后会自动重新打开，请不要关电脑</span></div>`; document.body.append(ov);
-  // 浏览器里开着的页面：等后台换成新版本再自己刷新
-  setInterval(async () => { try { const u = await api('/api/update'); if (u.current !== from || u.result) location.reload(); } catch (e) {} }, 1500);
 }
 function bindUpdate() {
   const box = $('#updBox'); if (!box) return;
-  renderUpd(); updFetch().then(u => { if (u && ['checking', 'downloading'].includes(u.state)) updWatch(); });
+  renderUpd(); updFetch().then(u => { if (u && u.state === 'checking') updWatch(); });
   box.onclick = async e => {
     const b = e.target.closest('[data-upd]'); if (!b || b.disabled) return;
-    const a = b.dataset.upd;
-    if (a === 'local') return $('#updFile').click();
-    if (a === 'install') return updInstall();
-    try { UPD = await api('/api/update/' + a, {}); renderUpd(); updWatch(); } catch (err) { toast('没连上后台', 'err'); }
-  };
-  box.onchange = async e => {
-    const f = e.target.files && e.target.files[0]; if (!f) return;
-    try {
-      const r = await (await fetch('/api/update/local', { method: 'POST', body: f })).json();
-      if (r.ok === false) return toast(r.error || '这个更新包装不了', 'err', 4200);
-      UPD = r; renderUpd();
-    } catch (err) { toast('没连上后台', 'err'); }
+    if (b.dataset.upd !== 'check') return;
+    try { UPD = await api('/api/update/check', {}); renderUpd(); updWatch(); } catch (err) { toast('没连上后台', 'err'); }
   };
 }
 async function updBoot() {
@@ -2484,6 +2460,7 @@ async function openSettings() {
     <div class="set-col"><b>tela 缓存位置</b><span>tela 把文本编码器的转换结果、提示词编码，以及内存不够时转存到硬盘的临时分片放在这里，加起来可能有几十 GB。留空 = 默认位置；C 盘空间小就改到别的盘（最好是固态硬盘）。改了以后旧位置的缓存不会自动搬过去，可以用下面的「清理缓存」删掉</span><input class="inp" id="s_cache" value="${esc(s.cache_dir || '')}" placeholder="${esc(r.cache_default || '')}"></div>
     <div class="set-row"><div class="t"><b>缓存占用</b><span id="s_csum">正在统计…</span></div><div class="ctl"><button class="gbtn" id="s_cclean">${ic('trash', 's')}清理缓存</button></div></div>
     <div class="set-row"><div class="t"><b>出片提醒</b><span>页面在后台时用系统通知提醒</span></div><button class="toggle ${s.notify ? 'on' : ''}" id="s_notify"></button></div>
+    <div class="set-row"><div class="t"><b>完成音效提醒</b><span>生成完成或失败时播放提示音</span></div><button class="toggle ${s.notify_sound !== false ? 'on' : ''}" id="s_sound"></button></div>
     <div class="set-foot"><span class="set-saved" id="s_state">改了就自动保存</span><span class="grow"></span>
       <button class="gbtn" id="s_out" title="在资源管理器里打开成片所在的文件夹">${ic('folder', 's')}打开输出文件夹</button></div>
     <div class="hint">成片码率和 Spark 从下一条任务起生效（改 Spark 会让 tela 重新加载一次模型），其余在下次启动 tela 时生效。</div>`);
@@ -2496,7 +2473,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on') });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound').classList.contains('on') });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
@@ -2538,6 +2515,7 @@ async function openSettings() {
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
   $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
+  $('#s_sound').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });
   $('#s_out').onclick = () => api('/api/open_dir', { dir: 'outputs' });
   $('#s_cache').addEventListener('change', saveNow);       // 只在离开输入框或回车时存：边打字边存会建出半截的文件夹
@@ -2717,8 +2695,8 @@ function chime(ok) {
   } catch (e) { }
 }
 function notifyDone(ok, title, body, poster) {
+  if (SETTINGS.notify_sound !== false) chime(ok);
   if (SETTINGS.notify === false) return;
-  chime(ok);
   if ('Notification' in window && Notification.permission === 'granted') {
     try { const n = new Notification(title, { body, icon: poster ? fileUrl(poster) : undefined, tag: 'tela-done' }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) { }
   }
@@ -3178,18 +3156,46 @@ async function runRelay(rl) {
   const mine = RL.cid && [STATUS.current, ...(STATUS.queue || [])].filter(j => j && j.relay && j.relay.id === RL.cid).length;
   if (mine && !(await askBox('这次长片接力还有段落没跑完', { sub: `还有 ${mine} 段在生成或排队。再点一次会把全部 ${rl.segs.length} 段重新排一遍。`, ok: '再排一遍', cancel: '不排了' }))) return;
   const cid = Math.random().toString(16).slice(2, 10) + Date.now().toString(16), jobs = [];
+  const useWindowed = rl.segs.length > 1 && TABS[tab].window && rl.segs.slice(1).every(sg => [5, 22, 39].includes(sg.overlap));
   try {
-    rl.segs.forEach((sg, k) => {
-      const [job] = buildJobs({ relay: true, prompt: sg.prompt, frames: sg.frames });
-      job.relay = { id: cid, index: k, total: rl.segs.length, n: sg.n, overlap: k === 0 ? 0 : sg.overlap, merge: !!(RL.merge && rl.segs.length > 1), last: k === rl.segs.length - 1 };
+    if (useWindowed) {
+      const rawTotal = rl.segs[0].frames + rl.segs.slice(1).reduce((a, sg) => a + Math.max(17, sg.frames - sg.overlap), 0);
+      const totalFrames = 5 + 17 * Math.max(1, Math.round((rawTotal - 5) / 17));
+      const wf = Math.min(141, Math.max(73, rl.segs[0].frames));
+      const wo = rl.segs[1].overlap;
+      const wins = winList(totalFrames, wf, wo);
+      let curEnd = 0;
+      const spans = rl.segs.map((sg, k) => {
+        const a = curEnd;
+        const net = k === 0 ? sg.frames : Math.max(17, sg.frames - sg.overlap);
+        curEnd += net;
+        return [a, curEnd];
+      });
+      const winPrompts = wins.map((w, wi) => {
+        if (wins.length === rl.segs.length) return rl.segs[wi].prompt;
+        const ownA = wi ? wins[wi - 1][1] : 0, ownB = w[1], mid = (ownA + ownB) * 0.5;
+        let idx = spans.findIndex(([sa, sb]) => mid >= sa && mid <= sb);
+        if (idx < 0) idx = Math.min(wi, rl.segs.length - 1);
+        return rl.segs[idx].prompt;
+      });
+      const [job] = buildJobs({ win: true, winFrames: wf, winOverlap: wo, prompt: winPrompts.join('\n||\n'), frames: totalFrames });
       jobs.push(job);
-    });
+    } else {
+      rl.segs.forEach((sg, k) => {
+        const [job] = buildJobs({ relay: true, prompt: sg.prompt, frames: sg.frames });
+        job.relay = { id: cid, index: k, total: rl.segs.length, n: sg.n, overlap: k === 0 ? 0 : sg.overlap, merge: !!(RL.merge && rl.segs.length > 1), last: k === rl.segs.length - 1 };
+        jobs.push(job);
+      });
+    }
   } catch (e) { return toast(e.message, 'err', 5000); }
   armSound();
   if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   let ok = 0; for (const j of jobs) if (await enqueue(j)) ok++;
   if (ok) { RL.cid = cid; RL.sig = ''; }
-  if (ok) toast(`长片接力：${ok} 段已加入队列` + (RL.merge && ok > 1 ? '，跑完后自动去重叠拼接' : ''), 'info', 4500);
+  if (ok) {
+    if (useWindowed) toast(`长片接力：已对齐「长视频分窗口」提交（${(jobs[0].request.frames / FPS).toFixed(1)}s）`, 'info', 4500);
+    else toast(`长片接力：${ok} 段已加入队列` + (RL.merge && ok > 1 ? '，跑完后自动去重叠拼接' : ''), 'info', 4500);
+  }
   poll();
 }
 
@@ -3310,14 +3316,14 @@ const PREP_MODES = [
 ];
 let _prepCfg = {
   mode: 'face_blur_landmarks', blur_level: '3', blur_hair: true, mask_alpha: 0.78,
-  draw_brow_line: true, draw_face_dots: true, draw_hands: true, start: '', end: '', t_sec: 0,
+  draw_brow_line: true, draw_face_dots: true, draw_hands: true, device: 'auto', start: '', end: '', t_sec: 0,
 };
 async function openPreprocessModal() {
   const el = document.createElement('div');
   el.className = 'ask';
   el.innerHTML = `<div class="ask-box prep-modal" role="dialog" aria-modal="true">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
-      <h3 style="margin:0">视频预处理工作台（CPU 零显存）</h3>
+      <h3 style="margin:0">视频预处理工作台</h3>
       <button class="ibtn" data-px="1" title="关闭">${ic('x')}</button>
     </div>
     <div class="prep-top">
@@ -3358,9 +3364,12 @@ async function openPreprocessModal() {
   };
 
   const renderModels = () => {
-    const ms = stData.models || {}, dl = stData.download;
+    const ms = stData.models || {}, dl = stData.download, dev = stData.device || {};
     const miss = Object.values(ms).filter(m => !m.exists && m.can_download);
-    const badges = Object.values(ms).map(m =>
+    const cudaBadge = dev.cuda_available
+      ? `<span class="prep-badge ok">⚡ CUDA 加速可用</span>`
+      : `<span class="prep-badge">CPU 模式</span>`;
+    const badges = cudaBadge + Object.values(ms).map(m =>
       `<span class="prep-badge ${m.exists ? 'ok' : 'miss'}">${m.exists ? '✓' : '!'} ${esc(m.name)} (${m.size_mb} MB)</span>`
     ).join('');
     let dlHtml = '';
@@ -3397,9 +3406,9 @@ async function openPreprocessModal() {
     const m = _prepCfg.mode, v = videos.find(x => x.path === curPath), dur = (v && v.meta && v.meta.duration) ? v.meta.duration : 15;
     let html = '';
     if (m === 'face_blur' || m === 'face_blur_landmarks') {
-      html += `<div class="prep-opt"><label>模糊强度</label><select id="poBlur">
+      html += `<div class="prep-opt"><label>模糊强度（越大越糊）</label><select id="poBlur">
         <option value="auto" ${_prepCfg.blur_level === 'auto' ? 'selected' : ''}>自动</option>
-        ${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${String(_prepCfg.blur_level) === String(n) ? 'selected' : ''}>${n} 档（越大约糊）</option>`).join('')}
+        ${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${String(_prepCfg.blur_level) === String(n) ? 'selected' : ''}>${n} 档</option>`).join('')}
       </select></div>`;
     }
     if (m === 'face_blur_landmarks') {
@@ -3415,7 +3424,11 @@ async function openPreprocessModal() {
       html += `<label class="prep-chk"><input type="checkbox" id="poHands" ${_prepCfg.draw_hands ? 'checked' : ''}>绘制手部骨架</label>
         <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>绘制面部/嘴唇点</label>`;
     }
-    html += `<div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
+    html += `<div class="prep-opt"><label>运行设备</label><select id="poDev">
+        <option value="auto" ${_prepCfg.device !== 'cpu' ? 'selected' : ''}>CUDA GPU 优先（自动回退 CPU）</option>
+        <option value="cpu" ${_prepCfg.device === 'cpu' ? 'selected' : ''}>仅 CPU（零显存）</option>
+      </select></div>
+      <div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
         <input type="range" id="poTime" min="0" max="${Math.max(0.5, dur - 0.1).toFixed(1)}" step="0.1" value="${Math.min(dur, +_prepCfg.t_sec || 0)}"></div>
       <div class="prep-opt"><label>截取起始 (秒，可留空)</label><input type="number" id="poStart" min="0" step="0.1" value="${esc(_prepCfg.start)}" placeholder="0"></div>
       <div class="prep-opt"><label>截取结束 (秒，可留空)</label><input type="number" id="poEnd" min="0" step="0.1" value="${esc(_prepCfg.end)}" placeholder="整段"></div>`;
@@ -3429,6 +3442,7 @@ async function openPreprocessModal() {
     paint($('#poTime', el));
     const bind = (id, fn) => { const n = $(id, el); if (n) n.onchange = n.oninput = () => { paint(n); fn(n); }; };
     bind('#poBlur', n => { _prepCfg.blur_level = n.value; });
+    bind('#poDev', n => { _prepCfg.device = n.value; });
     bind('#poHair', n => { _prepCfg.blur_hair = n.checked; });
     bind('#poBrow', n => { _prepCfg.draw_brow_line = n.checked; });
     bind('#poDots', n => { _prepCfg.draw_face_dots = n.checked; });
@@ -3445,20 +3459,22 @@ async function openPreprocessModal() {
     $('#prepRunBtn', el).disabled = !!running;
     $('#prepCanBtn', el).classList.toggle('hidden', !running);
     if (!j || !j.id) { $('#prepProg', el).innerHTML = ''; return; }
-    const pct = j.total ? Math.min(100, Math.round(j.done * 100 / j.total)) : (running ? 10 : 100);
+    const hasPct = j.total > 0 && j.done > 0;
+    const pct = hasPct ? Math.min(100, Math.round(j.done * 100 / j.total)) : (running ? 38 : 100);
     $('#prepProg', el).innerHTML = `<div class="prep-prog">
-      <div style="display:flex;justify-content:space-between;font-size:12px">
-        <b>${running ? '正在预处理…' : (j.state === 'done' ? '预处理完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '预处理失败'))}</b>
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px">
+        <b>${running ? '<i class="prep-spin"></i>正在预处理…' : (j.state === 'done' ? '预处理完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '预处理失败'))}</b>
         <span class="num">${esc(j.message || '')}</span>
       </div>
-      <div class="prep-bar"><i style="width:${pct}%"></i></div>
+      <div class="prep-bar ${running && !hasPct ? 'indet' : ''}"><i style="width:${pct}%"></i></div>
     </div>`;
     if (j.state === 'done' && j.asset && j.id !== lastDoneJobId) {
       lastDoneJobId = j.id;
       loadSources(j.asset.path);
+      const stProv = (j.stats && j.stats.provider) ? (j.stats.provider === 'CUDAExecutionProvider' ? ' · CUDA GPU' : ' · CPU') : '';
       $('#prepOut', el).innerHTML = `<div class="prep-pv">
         <div class="prep-pv-box" style="grid-column:1 / -1">
-          <span>输出成片 · ${esc(j.asset.name)}</span>
+          <span>输出成片 · ${esc(j.asset.name)}${stProv}</span>
           <video src="${fileUrl(j.asset.path)}" controls autoplay loop></video>
           <div style="display:flex;gap:8px;padding:8px 10px;align-items:center">
             <button class="gbtn ask-ok" id="prepUseRef" style="height:30px;padding:0 12px;font-size:12px">一键设为人物替换参考视频</button>
@@ -3517,23 +3533,43 @@ async function openPreprocessModal() {
   $('#prepPvBtn', el).onclick = async () => {
     if (!curPath) return toast('请先选择或上传一段视频', 'err');
     if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
-    toast('正在提取单帧预览…', 'info', 4000);
+    const pvBtn = $('#prepPvBtn', el);
+    pvBtn.disabled = true;
+    pvBtn.innerHTML = '<i class="prep-spin"></i>预览生成中…';
+    if (!stData.job || stData.job.state !== 'running') {
+      $('#prepProg', el).innerHTML = `<div class="prep-prog"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在提取并处理单帧预览…</b><span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></div><div class="prep-bar indet"><i></i></div></div>`;
+    }
     try {
       const r = await api('/api/preprocess/preview', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg, t_sec: _prepCfg.t_sec });
       if (!r.ok) return toast(r.error || '预览失败', 'err');
       const inf = r.info || {};
+      const devTag = inf.provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU';
       $('#prepOut', el).innerHTML = `<div class="prep-pv">
         <div class="prep-pv-box"><span>原画面 (${(+_prepCfg.t_sec || 0).toFixed(1)}s)</span><img src="${r.orig_url}"></div>
-        <div class="prep-pv-box"><span>预处理效果 · ${inf.ms || 0} ms · ${inf.face ? '已识别面部' : (inf.person ? '已识别人体' : '未检出主体')}</span><img src="${r.proc_url}"></div>
+        <div class="prep-pv-box"><span>预处理效果 · ${inf.ms || 0} ms · ${devTag} · ${inf.face ? '已识别面部' : (inf.person ? '已识别人体' : '未检出主体')}</span><img src="${r.proc_url}"></div>
       </div>`;
     } catch (err) { toast('预览失败：' + err.message, 'err'); }
+    finally {
+      pvBtn.disabled = false;
+      pvBtn.innerHTML = `${ic('image', 's')}单帧预览`;
+      if (!stData.job || stData.job.state !== 'running') $('#prepProg', el).innerHTML = '';
+    }
   };
 
   $('#prepRunBtn', el).onclick = async () => {
     if (!curPath) return toast('请先选择或上传一段视频', 'err');
     if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
+    const runBtn = $('#prepRunBtn', el);
+    runBtn.disabled = true;
+    $('#prepCanBtn', el).classList.remove('hidden');
+    $('#prepProg', el).innerHTML = `<div class="prep-prog"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在启动视频预处理…</b><span>准备中</span></div><div class="prep-bar indet"><i></i></div></div>`;
     const r = await api('/api/preprocess/run', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg }).catch(e => ({ ok: false, error: e.message }));
-    if (!r.ok) return toast(r.error || '启动失败', 'err');
+    if (!r.ok) {
+      runBtn.disabled = false;
+      $('#prepCanBtn', el).classList.add('hidden');
+      $('#prepProg', el).innerHTML = '';
+      return toast(r.error || '启动失败', 'err');
+    }
     refreshStatus();
   };
   $('#prepCanBtn', el).onclick = () => api('/api/preprocess/cancel', {}).then(() => refreshStatus());

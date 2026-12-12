@@ -59,6 +59,7 @@ DEFAULT_SETTINGS = {
     "preload_codecs": "auto",
     "extra_args": "",
     "notify": True,
+    "notify_sound": True,
     "gpu_limit": "off",
     "gpu": "",            # 用哪块显卡（nvidia-smi 的编号）；留空 = 第一块   # 新版 tela：GPU 占用上限（百分比），off = 不限
     "text_quant": "auto", # 新版 tela：文本编码器用哪种精度的文件，auto = tela 自己挑
@@ -1418,6 +1419,20 @@ def trim_memory():
 GPUS = []     # 所有显卡：[{index, name, mem_total}]
 
 
+def _preprocess_cuda_dirs():
+    """收集可能存放 CUDA / cuDNN 运行库 DLL 的目录。"""
+    dirs = []
+    try:
+        te = tela_exe()
+        if te:
+            dirs.append(str(Path(te).parent))
+    except Exception:
+        pass
+    for d in (TELA_HOME / "tela" / "bin", TELA_HOME / "bin"):
+        dirs.append(str(d))
+    return dirs
+
+
 def gpu_index():
     """设置里选的显卡编号（nvidia-smi 的顺序）；没选或那块卡不在了就用第一块。"""
     g = str(SETTINGS.get("gpu") or "")
@@ -1701,11 +1716,11 @@ def stage_from_log(lines, prev):
         low = line.lower()
         if low.startswith(("stages ", "render ", "clip ")):
             stage = "收尾"
-        elif "video_vae loaded" in low or low.startswith("decode"):
+        elif low.startswith("decode") or ("video_vae loaded" in low and stage == "采样") or "vae_decode" in low:
             stage = "解码"
         elif "sampl" in low or re.search(r"\bstep\s*\d+", low):
             stage = "采样"
-        elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low:
+        elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low or low.startswith("refmod "):
             stage = "编码" if stage in ("准备", "编码") else stage
     return stage
 
@@ -2570,6 +2585,11 @@ def run_job(job):
                 opts_now.append("refmod-present=auto")
             req["options"] = opts_now
     _prepare_relay_segment(job, req)
+    try:
+        import video_preprocess
+        video_preprocess.release_sessions()
+    except Exception:
+        pass
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -2584,13 +2604,6 @@ def run_job(job):
             te = tela_opts()[0]
             raise RuntimeError((TELA.error or "tela 启动失败") + (f"。现在用的是自选文本编码器 {te}，可能是它加载不了，请在设置里换回默认" if te else ""))
     rl = job.get("relay")
-    if reused_tela and isinstance(rl, dict) and int(rl.get("index") or 0) > 0:
-        job["stage"] = "清理显存"
-        res_free = TELA.post("/free", {}, timeout=60)
-        if res_free.get("ok"):
-            log(f"长片接力 第 {int(rl.get('index') or 0) + 1}/{rl.get('total') or '?'} 段：已先清理上一段残留显存")
-        else:
-            log(f"长片接力：段间清理显存未成功（{res_free.get('error') or '未知原因'}），继续尝试生成")
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if job.get("expand"):
@@ -2978,7 +2991,13 @@ class Handler(BaseHTTPRequestHandler):
             with PREPROCESS_LOCK:
                 job_snap = dict(PREPROCESS_JOB) if PREPROCESS_JOB else None
                 dl_snap = dict(PREPROCESS_DL) if PREPROCESS_DL else None
-            return self.send_json({"ok": True, **video_preprocess.model_status(), "job": job_snap, "download": dl_snap})
+            return self.send_json({
+                "ok": True,
+                **video_preprocess.model_status(),
+                "device": video_preprocess.device_info(_preprocess_cuda_dirs()),
+                "job": job_snap,
+                "download": dl_snap,
+            })
         if path == "/api/status":
             return self.send_json(self.status())
         if path == "/api/jobs/preview":
@@ -3198,6 +3217,11 @@ class Handler(BaseHTTPRequestHandler):
         if CURRENT["job"]:
             return self.send_json({"ok": False, "error": "有任务正在生成，等它跑完或先取消"}, 409)
         v0, r0 = GPU.get("mem_used"), (_ram()[0] if os.name == "nt" else None)
+        try:
+            import video_preprocess
+            video_preprocess.release_sessions()
+        except Exception:
+            pass
         if mode == "vram":
             if not TELA.alive():
                 return self.send_json({"ok": False, "error": "tela 没有运行，显存不是它占的"}, 400)
@@ -3305,9 +3329,11 @@ class Handler(BaseHTTPRequestHandler):
         if not p:
             return self.send_json({"ok": False, "error": "请选择有效视频"}, 404)
         mode = str(body.get("mode") or "face_blur_landmarks")
-        opts = body.get("opts") if isinstance(body.get("opts"), dict) else {}
+        opts = dict(body.get("opts")) if isinstance(body.get("opts"), dict) else {}
+        opts.setdefault("device_id", gpu_index())
+        opts["extra_dirs"] = _preprocess_cuda_dirs()
         t_sec = float(body.get("t_sec") or 0.0)
-        res = video_preprocess.preview_frame(p, mode, opts, t_sec, probe(p), CACHE)
+        res = video_preprocess.run_preview_subprocess(p, mode, opts, t_sec, probe(p), CACHE)
         return self.send_json({
             "ok": True,
             "orig_url": "/file?path=" + urllib.parse.quote(res["orig"]),
@@ -3322,7 +3348,9 @@ class Handler(BaseHTTPRequestHandler):
         if not p:
             return self.send_json({"ok": False, "error": "请选择有效视频"}, 404)
         mode = str(body.get("mode") or "face_blur_landmarks")
-        opts = body.get("opts") if isinstance(body.get("opts"), dict) else {}
+        opts = dict(body.get("opts")) if isinstance(body.get("opts"), dict) else {}
+        opts.setdefault("device_id", gpu_index())
+        opts["extra_dirs"] = _preprocess_cuda_dirs()
         with PREPROCESS_LOCK:
             if PREPROCESS_JOB and PREPROCESS_JOB.get("state") == "running":
                 return self.send_json({"ok": False, "error": "已有视频正在预处理，请等待完成或先取消"}, 409)
@@ -3331,7 +3359,7 @@ class Handler(BaseHTTPRequestHandler):
             out_path = INPUTS / out_name
             PREPROCESS_JOB.clear()
             PREPROCESS_JOB.update({
-                "id": jid, "state": "running", "mode": mode, "src": p, "out": str(out_path),
+                "id": jid, "state": "running", "mode": mode, "src": str(p), "out": str(out_path),
                 "done": 0, "total": 0, "message": "准备中…", "cancel": False, "error": "", "asset": None,
             })
 
@@ -3344,13 +3372,14 @@ class Handler(BaseHTTPRequestHandler):
                 def is_cancelled():
                     with PREPROCESS_LOCK:
                         return bool(PREPROCESS_JOB.get("cancel"))
-                st = video_preprocess.process_video(p, out_path, mode, opts, meta, progress_cb=on_prog, cancel_check=is_cancelled)
+                st = video_preprocess.run_process_subprocess(p, out_path, mode, opts, meta, progress_cb=on_prog, cancel_check=is_cancelled)
                 disp = f"预处理_{mode}_{Path(p).stem}.mp4"
                 asset = register_input(out_path, disp, "video", origin="preprocess")
                 with PREPROCESS_LOCK:
+                    avg_txt = f"，平均 {st['avg_ms']:.0f} ms/帧" if st.get("avg_ms") else ""
                     PREPROCESS_JOB.update({
                         "state": "done", "done": st.get("frames", 0), "total": st.get("frames", 0),
-                        "message": f"完成（{st.get('frames', 0)} 帧，耗时 {st.get('elapsed', 0)} 秒）",
+                        "message": f"完成（{st.get('frames', 0)} 帧，耗时 {st.get('elapsed', 0)} 秒{avg_txt}）",
                         "asset": asset, "stats": st,
                     })
             except Exception as e:
@@ -3514,44 +3543,20 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(UPDATER.snapshot())
 
     def post_api_update_download(self):
-        UPDATER.download()
-        return self.send_json(UPDATER.snapshot())
+        return self.send_json({"ok": False, "error": "当前为定制分支，已禁用直接下载与覆盖更新；仅提示上游最新版本，请通过 Git 同步合并"}, 403)
 
     def post_api_update_pause(self):
-        UPDATER.pause()
-        return self.send_json(UPDATER.snapshot())
+        return self.send_json({"ok": False, "error": "当前为定制分支，已禁用直接下载与覆盖更新；仅提示上游最新版本，请通过 Git 同步合并"}, 403)
 
     def post_api_update_ack(self):
         UPDATER.ack()
         return self.send_json({"ok": True})
 
     def post_api_update_local(self):
-        data = self.read_body()
-        if not data or len(data) > 6 * 2**30:
-            return self.send_json({"ok": False, "error": "更新包是空的，或者太大"}, 400)
-        try:
-            UPDATER.local(data)
-        except Exception as e:
-            return self.send_json({"ok": False, "error": str(e)}, 400)
-        return self.send_json(UPDATER.snapshot())
+        return self.send_json({"ok": False, "error": "当前为定制分支，已禁用本地更新包覆盖安装；请通过 Git 同步合并"}, 403)
 
     def post_api_update_install(self):
-        if CURRENT["job"] or QUEUE:
-            return self.send_json({"ok": False, "error": "还有任务在生成或排队，等它们跑完再更新"}, 409)
-        try:
-            launcher = UPDATER.install(os.getpid())
-        except Exception as e:
-            return self.send_json({"ok": False, "error": str(e)}, 400)
-
-        def bye():
-            # 先把 tela 停掉、显存让出来。有启动器时由安装器去关启动器（后台跟着停）；没有启动器就自己退出
-            try:
-                TELA.stop()
-            finally:
-                if not launcher:
-                    os._exit(0)
-        threading.Timer(0.6, bye).start()
-        return self.send_json(UPDATER.snapshot())
+        return self.send_json({"ok": False, "error": "当前为定制分支，已禁用自动覆盖安装；请通过 Git 同步合并"}, 403)
 
     def post_api_cache_clean(self):
         body = self.read_json()
@@ -3579,7 +3584,7 @@ class Handler(BaseHTTPRequestHandler):
             if g and not g.isdigit():
                 return self.send_json({"ok": False, "error": "显卡编号不对"})
             SETTINGS["gpu"] = g
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant"):
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant"):
             if k in body:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)

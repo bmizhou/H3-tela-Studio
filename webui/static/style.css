@@ -643,7 +643,7 @@ details.adv[open] summary svg { transform:rotate(90deg); }
 @keyframes fade { from { opacity:0; } }
 .lightbox img, .lightbox video { max-width:100%; max-height:100%; border-radius:14px; box-shadow:0 30px 80px rgba(0,0,0,.6); }
 .lightbox .close { position:absolute; top:18px; right:18px; color:#fff; width:40px; height:40px; border-radius:50%; background:rgba(255,255,255,.1); }
-.toasts { position:fixed; top:22px; left:50%; transform:translateX(-50%); z-index:100; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; }
+.toasts { position:fixed; top:22px; left:50%; transform:translateX(-50%); z-index:250; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; }
 .toast { display:flex; align-items:center; gap:9px; height:42px; padding:0 18px 0 14px; border-radius:999px; background:var(--card); color:var(--text); border:1px solid var(--line-2); box-shadow:var(--shadow-lg); font-size:13px; font-weight:600; animation:tin .22s var(--ease); max-width:70vw; }
 .toast svg { color:var(--ok); }
 .toast.err svg { color:var(--danger); }
@@ -1378,8 +1378,12 @@ html:not(.theme-dark) .prep-badge.ok { color:#15803d; }
 .prep-pv-box span { padding:5px 10px; font-size:11.5px; color:var(--muted); border-bottom:1px solid var(--line); }
 .prep-pv-box img, .prep-pv-box video { width:100%; max-height:280px; object-fit:contain; background:#0d0b14; display:block; }
 .prep-prog { margin-top:10px; padding:10px 12px; border-radius:12px; border:1px solid var(--line); background:var(--soft); }
-.prep-bar { height:7px; border-radius:999px; background:var(--card-2); overflow:hidden; margin:6px 0; }
+.prep-bar { height:7px; border-radius:999px; background:var(--card-2); overflow:hidden; margin:6px 0; position:relative; }
 .prep-bar > i { display:block; height:100%; background:var(--grad); transition:width .2s; }
+.prep-bar.indet > i { width:38% !important; animation:prepSlide 1.15s ease-in-out infinite; }
+.prep-spin { display:inline-block; width:13px; height:13px; border:2px solid currentColor; border-top-color:transparent; border-radius:50%; animation:prepSpin .75s linear infinite; vertical-align:-2px; margin-right:5px; }
+@keyframes prepSpin { to { transform:rotate(360deg); } }
+@keyframes prepSlide { 0% { transform:translateX(-110%); } 100% { transform:translateX(280%); } }
 
 /* 清理 tela 缓存 */
 .ask-box.cc { width:min(620px, 100%); }

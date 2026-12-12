@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""视频预处理工作台（纯 CPU：numpy + onnxruntime + ffmpeg，零显存占用）。
+"""视频预处理工作台（numpy + onnxruntime + ffmpeg，支持 CUDA GPU 加速与 CPU 回退）。
 
 支持 4 种预处理方案：
 1. face_blur           ：仅脸部模糊（复用 YuNet）
@@ -7,13 +7,16 @@
 3. seg_pose            ：人像分割涂色（红发/绿脸/蓝身）+ 全身姿态骨架 + 面部关键点
 4. pose_only           ：纯黑底全身姿态骨架 + 面部关键点（可直接配 ControlNet 使用）
 """
+import gc
 import math
 import os
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # 便携版 embeddable Python 不会自动把脚本目录加入 sys.path
 import face_blur
 
 ROOT = Path(__file__).resolve().parent
@@ -78,15 +81,101 @@ HAND_EDGES = [
 ]
 
 _SESSIONS = {}
+_CUDA_DLL_DIRS_ADDED = set()
+_CUDA_DLL_HANDLES = []
+_ORT_PRELOADED = False
 
 
 def _libs():
     return face_blur._libs()
 
 
-def _get_session(key):
-    if key in _SESSIONS:
-        return _SESSIONS[key]
+def _setup_cuda_dll_dirs(extra_dirs=None):
+    """在 Windows 下注册 CUDA / cuDNN DLL 搜索目录，便于 onnxruntime-gpu 加载。"""
+    if os.name != "nt":
+        return
+    cands = []
+    for d in (extra_dirs or []):
+        if d:
+            cands.append(Path(d))
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        cp = Path(cuda_path)
+        cands.extend([cp / "bin" / "x64", cp / "bin"])
+    for root in (Path(r"E:\CUDA"), Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")):
+        if root.is_dir():
+            cands.extend([root / "bin" / "x64", root / "bin"])
+            for sub in sorted(root.glob("v13.*"), reverse=True) + sorted(root.glob("v12.*"), reverse=True):
+                cands.extend([sub / "bin" / "x64", sub / "bin"])
+    py_dir = Path(sys.executable).resolve().parent
+    cands.extend([
+        py_dir / "Lib" / "site-packages" / "nvidia" / "cu13" / "bin" / "x86_64",
+        py_dir / "Lib" / "site-packages" / "nvidia" / "cu13" / "bin",
+        py_dir / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
+        py_dir,
+        py_dir / "Library" / "bin",
+    ])
+
+    cur_path = os.environ.get("PATH", "")
+    path_parts = [p for p in cur_path.split(os.pathsep) if p]
+    for d in cands:
+        try:
+            if not d.is_dir():
+                continue
+            key = os.path.normcase(str(d.resolve()))
+            if key in _CUDA_DLL_DIRS_ADDED:
+                continue
+            _CUDA_DLL_DIRS_ADDED.add(key)
+            if hasattr(os, "add_dll_directory"):
+                _CUDA_DLL_HANDLES.append(os.add_dll_directory(str(d)))
+            s = str(d)
+            if s not in path_parts:
+                path_parts.insert(0, s)
+        except OSError:
+            pass
+    os.environ["PATH"] = os.pathsep.join(path_parts)
+
+
+def _preload_ort_cuda_dlls(ort):
+    """预加载 site-packages/nvidia 下随包附带的 CUDA 13 与 cuDNN 9 DLL。"""
+    global _ORT_PRELOADED
+    if _ORT_PRELOADED:
+        return
+    _ORT_PRELOADED = True
+    if hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
+        except Exception:
+            pass
+
+
+def device_info(extra_dirs=None):
+    """返回当前 onnxruntime 版本及 CUDA Provider 可用性（不加载 CUDA DLL，避免主进程占用显存）。"""
+    _setup_cuda_dll_dirs(extra_dirs)
+    _, ort = _libs()
+    providers = list(ort.get_available_providers())
+    return {
+        "cuda_available": "CUDAExecutionProvider" in providers,
+        "providers": providers,
+        "ort_version": getattr(ort, "__version__", ""),
+    }
+
+
+def release_sessions():
+    """释放缓存的 ONNX 推理会话，回收显存与内存。"""
+    _SESSIONS.clear()
+    gc.collect()
+
+
+def _get_session(key, device="auto", device_id=0, extra_dirs=None):
+    """获取或创建指定模型与设备的 ONNX 推理会话，返回 (sess, actual_provider)。"""
+    dev_id = int(device_id or 0)
+    dev_mode = str(device or "auto").lower()
+    want_cuda = (dev_mode != "cpu") and device_info(extra_dirs)["cuda_available"]
+    cache_key = (key, want_cuda, dev_id)
+    if cache_key in _SESSIONS:
+        return _SESSIONS[cache_key]
+
     _, ort = _libs()
     info = MODELS.get(key)
     if not info:
@@ -96,9 +185,51 @@ def _get_session(key):
         raise RuntimeError(f"缺少预处理模型 {info['name']}（{p.name}），请先点击「一键下载模型」")
     opt = ort.SessionOptions()
     opt.log_severity_level = 3
-    sess = ort.InferenceSession(p.read_bytes(), sess_options=opt, providers=["CPUExecutionProvider"])
-    _SESSIONS[key] = sess
-    return sess
+    model_bytes = p.read_bytes()
+
+    sess = None
+    actual = "CPUExecutionProvider"
+    if want_cuda:
+        _preload_ort_cuda_dlls(ort)
+        try:
+            cuda_opts = {
+                "device_id": dev_id,
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": "HEURISTIC",
+            }
+            sess = ort.InferenceSession(
+                model_bytes,
+                sess_options=opt,
+                providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+            )
+            provs = sess.get_providers() if hasattr(sess, "get_providers") else []
+            actual = provs[0] if provs else "CPUExecutionProvider"
+        except Exception:
+            sess = None
+
+    if sess is None:
+        sess = ort.InferenceSession(model_bytes, sess_options=opt, providers=["CPUExecutionProvider"])
+        actual = "CPUExecutionProvider"
+        cache_key = (key, False, dev_id)
+
+    _SESSIONS[cache_key] = (sess, actual)
+    return sess, actual
+
+
+def _run_with_fallback(key, feed_fn, device="auto", device_id=0, extra_dirs=None):
+    """执行 ONNX 推理；若 CUDA 运行期失败，则淘汰会话并自动回退到 CPU 重试。"""
+    dev_id = int(device_id or 0)
+    sess, prov = _get_session(key, device=device, device_id=dev_id, extra_dirs=extra_dirs)
+    in_name = sess.get_inputs()[0].name
+    try:
+        return sess.run(None, {in_name: feed_fn()}), prov
+    except Exception:
+        if prov != "CUDAExecutionProvider":
+            raise
+        _SESSIONS.pop((key, True, dev_id), None)
+        sess_cpu, prov_cpu = _get_session(key, device="cpu", device_id=dev_id, extra_dirs=extra_dirs)
+        in_cpu = sess_cpu.get_inputs()[0].name
+        return sess_cpu.run(None, {in_cpu: feed_fn()}), prov_cpu
 
 
 def model_status():
@@ -167,7 +298,7 @@ def download_model(key, progress_cb=None):
 
 
 def _resize_bilinear(img, out_h, out_w):
-    """纯 NumPy 双线性缩放：img 为 (H, W, C) float32/uint8。"""
+    """纯 NumPy 双线性缩放：img 为 (H, W) 或 (H, W, C) float32/uint8。"""
     np, _ = _libs()
     h, w = img.shape[0], img.shape[1]
     if h == out_h and w == out_w:
@@ -178,40 +309,45 @@ def _resize_bilinear(img, out_h, out_w):
     x0 = np.floor(xs).astype(np.int32)
     y1 = np.minimum(y0 + 1, h - 1)
     x1 = np.minimum(x0 + 1, w - 1)
-    wy = (ys - y0).astype(np.float32)[:, None, None]
-    wx = (xs - x0).astype(np.float32)[None, :, None]
-    f = img.astype(np.float32, copy=False)
-    top = f[y0[:, None], x0[None, :]] * (np.float32(1.0) - wx) + f[y0[:, None], x1[None, :]] * wx
-    bot = f[y1[:, None], x0[None, :]] * (np.float32(1.0) - wx) + f[y1[:, None], x1[None, :]] * wx
+    wy = (ys - y0).astype(np.float32)[:, None]
+    wx = (xs - x0).astype(np.float32)[None, :]
+    if img.ndim == 3:
+        wy = wy[:, :, None]
+        wx = wx[:, :, None]
+    iy0, ix0 = y0[:, None], x0[None, :]
+    iy1, ix1 = y1[:, None], x1[None, :]
+    top = img[iy0, ix0].astype(np.float32, copy=False) * (np.float32(1.0) - wx) + img[iy0, ix1].astype(np.float32, copy=False) * wx
+    bot = img[iy1, ix0].astype(np.float32, copy=False) * (np.float32(1.0) - wx) + img[iy1, ix1].astype(np.float32, copy=False) * wx
     return (top * (np.float32(1.0) - wy) + bot * wy).astype(np.float32, copy=False)
 
 
-def _run_seg(rgb):
-    """运行人像部位分割，返回 (cls_map_hw, probs_hw6, person_bbox_or_none)。
+def _run_seg(rgb, device="auto", device_id=0, extra_dirs=None):
+    """运行人像部位分割，返回 (cls_256, probs_256, person_bbox_or_none, provider)。
     类别：0=背景, 1=头发, 2=身体皮肤, 3=脸部皮肤, 4=衣服, 5=其他。
     """
     np, _ = _libs()
-    sess = _get_session("seg")
     h, w = rgb.shape[:2]
     inp = (_resize_bilinear(rgb, 256, 256) / np.float32(255.0)).astype(np.float32, copy=False)
-    in_name = sess.get_inputs()[0].name
-    logits = sess.run(None, {in_name: inp[None]})[0][0]  # (256, 256, 6)
+    outs, prov = _run_with_fallback("seg", lambda: inp[None], device=device, device_id=device_id, extra_dirs=extra_dirs)
+    logits = outs[0][0]  # (256, 256, 6)
     ex = np.exp(logits - np.max(logits, axis=-1, keepdims=True))
     probs_256 = ex / np.sum(ex, axis=-1, keepdims=True)
-    probs = _resize_bilinear(probs_256, h, w)
-    cls_map = np.argmax(probs, axis=-1).astype(np.uint8)
-    fg = cls_map > 0
+    cls_256 = np.argmax(logits, axis=-1).astype(np.uint8)
     bbox = None
-    ys, xs = np.nonzero(fg)
-    if len(xs) >= 32:
-        bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
-    return cls_map, probs, bbox
+    ys, xs = np.nonzero(cls_256 > 0)
+    if len(xs) >= 2:
+        bbox = (
+            float(xs.min()) * w / 256.0,
+            float(ys.min()) * h / 256.0,
+            float(xs.max() + 1) * w / 256.0,
+            float(ys.max() + 1) * h / 256.0,
+        )
+    return cls_256, probs_256, bbox, prov
 
 
-def _run_dwpose(rgb, bbox=None):
-    """运行 DWPose，返回 (pts_133x2_in_frame, scores_133)。"""
+def _run_dwpose(rgb, bbox=None, device="auto", device_id=0, extra_dirs=None):
+    """运行 DWPose，返回 (pts_133x2_in_frame, scores_133, provider)。"""
     np, _ = _libs()
-    sess = _get_session("dwpose")
     h, w = rgb.shape[:2]
     if bbox is not None:
         x1, y1, x2, y2 = bbox
@@ -249,9 +385,10 @@ def _run_dwpose(rgb, bbox=None):
     x1 = np.minimum(x0 + 1, w - 1)
     wy = (yi - y0).astype(np.float32)[:, None, None]
     wx = (xi - x0).astype(np.float32)[None, :, None]
-    f = rgb.astype(np.float32, copy=False)
-    top = f[y0[:, None], x0[None, :]] * (np.float32(1.0) - wx) + f[y0[:, None], x1[None, :]] * wx
-    bot = f[y1[:, None], x0[None, :]] * (np.float32(1.0) - wx) + f[y1[:, None], x1[None, :]] * wx
+    iy0, ix0 = y0[:, None], x0[None, :]
+    iy1, ix1 = y1[:, None], x1[None, :]
+    top = rgb[iy0, ix0].astype(np.float32, copy=False) * (np.float32(1.0) - wx) + rgb[iy0, ix1].astype(np.float32, copy=False) * wx
+    bot = rgb[iy1, ix0].astype(np.float32, copy=False) * (np.float32(1.0) - wx) + rgb[iy1, ix1].astype(np.float32, copy=False) * wx
     patch = (top * (np.float32(1.0) - wy) + bot * wy).astype(np.float32, copy=False)
     mask_in = (valid_y[:, None] & valid_x[None, :])[..., None]
     patch = np.where(mask_in, patch, np.float32(0.0))
@@ -262,8 +399,9 @@ def _run_dwpose(rgb, bbox=None):
     std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
     norm = ((bgr - mean) / std).astype(np.float32, copy=False).transpose(2, 0, 1)[None]  # (1, 3, 384, 288)
 
-    in_name = sess.get_inputs()[0].name
-    simcc_x, simcc_y = sess.run(None, {in_name: norm})
+    (simcc_x, simcc_y), prov = _run_with_fallback(
+        "dwpose", lambda: norm, device=device, device_id=device_id, extra_dirs=extra_dirs
+    )
     sx = simcc_x[0]  # (133, 576)
     sy = simcc_y[0]  # (133, 768)
     ix = np.argmax(sx, axis=-1)
@@ -274,7 +412,7 @@ def _run_dwpose(rgb, bbox=None):
     px = (ix.astype(np.float32) / 2.0) / 288.0 * crop_w + cx1
     py = (iy.astype(np.float32) / 2.0) / 384.0 * crop_h + cy1
     pts = np.stack([px, py], axis=-1)
-    return pts, scores
+    return pts, scores, prov
 
 
 def _draw_dot(img, x, y, r, color):
@@ -287,18 +425,32 @@ def _draw_dot(img, x, y, r, color):
     if x1 <= x0 or y1 <= y0:
         return
     np, _ = _libs()
-    yy, xx = np.mgrid[y0:y1, x0:x1]
+    yy = np.arange(y0, y1, dtype=np.int32)[:, None]
+    xx = np.arange(x0, x1, dtype=np.int32)[None, :]
     m = (xx - ix) ** 2 + (yy - iy) ** 2 <= r * r + 0.25
     img[y0:y1, x0:x1][m] = color
 
 
 def _draw_line(img, x0, y0, x1, y1, color, thickness=2):
-    dist = math.hypot(x1 - x0, y1 - y0)
-    steps = max(1, int(math.ceil(dist)))
-    r = max(1, thickness // 2)
-    for k in range(steps + 1):
-        t = k / steps
-        _draw_dot(img, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, color)
+    h, w = img.shape[:2]
+    r = max(1.0, thickness * 0.5)
+    bx0 = max(0, int(math.floor(min(x0, x1) - r)))
+    bx1 = min(w, int(math.ceil(max(x0, x1) + r)) + 1)
+    by0 = max(0, int(math.floor(min(y0, y1) - r)))
+    by1 = min(h, int(math.ceil(max(y0, y1) + r)) + 1)
+    if bx1 <= bx0 or by1 <= by0:
+        return
+    np, _ = _libs()
+    yy = np.arange(by0, by1, dtype=np.float32)[:, None]
+    xx = np.arange(bx0, bx1, dtype=np.float32)[None, :]
+    dx, dy = float(x1 - x0), float(y1 - y0)
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= 1e-6:
+        dist2 = (xx - x0) ** 2 + (yy - y0) ** 2
+    else:
+        t = np.clip(((xx - x0) * dx + (yy - y0) * dy) / seg_len2, 0.0, 1.0)
+        dist2 = (xx - (x0 + t * dx)) ** 2 + (yy - (y0 + t * dy)) ** 2
+    img[by0:by1, bx0:bx1][dist2 <= r * r + 0.25] = color
 
 
 def _draw_face_landmarks(img, pts, scores, opts):
@@ -355,18 +507,22 @@ def _draw_pose(img, pts, scores, opts):
     _draw_face_landmarks(img, pts, scores, {**opts, "draw_brow_line": opts.get("draw_brow_line", False)})
 
 
-def _blur_with_soft_mask(frame, soft_mask, divisor):
-    """用 [0, 1] 软遮罩把原图高斯模糊后混回 frame（就地修改）。"""
+def _blur_with_soft_mask_256(frame, soft_mask_256, divisor):
+    """用 256x256 的 [0, 1] 软遮罩把原图局部区域高斯模糊后混回 frame（就地修改）。"""
     np, _ = _libs()
-    ys, xs = np.nonzero(soft_mask > 0.02)
-    if len(xs) < 16:
+    ys, xs = np.nonzero(soft_mask_256 > 0.02)
+    if len(xs) < 2:
         return False
     h, w = frame.shape[:2]
-    bw = max(16.0, float(xs.max() - xs.min()))
+    x_min, x_max = float(xs.min()) * w / 256.0, float(xs.max() + 1) * w / 256.0
+    y_min, y_max = float(ys.min()) * h / 256.0, float(ys.max() + 1) * h / 256.0
+    bw = max(16.0, x_max - x_min)
     sigma = max(4.0, bw / max(4.0, float(divisor)))
     pad = int(min(64, max(8, sigma * 1.5)))
-    left, right = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
-    top, bottom = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+    left, right = max(0, int(x_min) - pad), min(w, int(math.ceil(x_max)) + pad + 1)
+    top, bottom = max(0, int(y_min) - pad), min(h, int(math.ceil(y_max)) + pad + 1)
+    if right <= left or bottom <= top:
+        return False
     region = frame[top:bottom, left:right].astype(np.float32)
     k = max(1, int(sigma / 2.5))
     if k > 1:
@@ -379,8 +535,19 @@ def _blur_with_soft_mask(frame, soft_mask, divisor):
         soft = face_blur._box_blur(face_blur._box_blur(soft, max(1, k // 2), 0), max(1, k // 2), 1)
     else:
         soft = face_blur._gaussian(region, sigma)
-    m = np.clip(soft_mask[top:bottom, left:right], 0.0, 1.0)[..., None]
-    frame[top:bottom, left:right] = np.clip(region * (1.0 - m) + soft * m + 0.5, 0, 255).astype(np.uint8)
+    # 仅对 ROI 范围双线性采样 256x256 遮罩，避免全图放大 6 通道概率图
+    y_f = np.clip(np.arange(top, bottom, dtype=np.float32) * (255.0 / max(1, h - 1)), 0.0, 255.0)
+    x_f = np.clip(np.arange(left, right, dtype=np.float32) * (255.0 / max(1, w - 1)), 0.0, 255.0)
+    my0 = np.floor(y_f).astype(np.int32)
+    mx0 = np.floor(x_f).astype(np.int32)
+    my1 = np.minimum(my0 + 1, 255)
+    mx1 = np.minimum(mx0 + 1, 255)
+    mwy = (y_f - my0).astype(np.float32)[:, None]
+    mwx = (x_f - mx0).astype(np.float32)[None, :]
+    m_top = soft_mask_256[my0[:, None], mx0[None, :]] * (np.float32(1.0) - mwx) + soft_mask_256[my0[:, None], mx1[None, :]] * mwx
+    m_bot = soft_mask_256[my1[:, None], mx0[None, :]] * (np.float32(1.0) - mwx) + soft_mask_256[my1[:, None], mx1[None, :]] * mwx
+    roi_mask = np.clip(m_top * (np.float32(1.0) - mwy) + m_bot * mwy, 0.0, 1.0)[..., None]
+    frame[top:bottom, left:right] = np.clip(region * (1.0 - roi_mask) + soft * roi_mask + 0.5, 0, 255).astype(np.uint8)
     return True
 
 
@@ -397,7 +564,10 @@ def _render_frame(rgb, mode, opts, prev_bbox=None, yunet_box=None):
     np, _ = _libs()
     out = rgb.copy()
     h, w = out.shape[:2]
-    info = {"mode": mode, "person": False, "face": False}
+    info = {"mode": mode, "person": False, "face": False, "provider": "CPUExecutionProvider"}
+    dev = str((opts or {}).get("device") or "auto").lower()
+    dev_id = int((opts or {}).get("device_id") or 0)
+    extra_dirs = (opts or {}).get("extra_dirs")
 
     if mode == "face_blur":
         setting = face_blur.parse(opts.get("blur_level", "auto")) or "auto"
@@ -422,13 +592,19 @@ def _render_frame(rgb, mode, opts, prev_bbox=None, yunet_box=None):
             info["person"] = True
         return out, prev_bbox, info
 
-    cls_map, probs, cur_bbox = (None, None, None)
+    cls_256, probs_256, cur_bbox = (None, None, None)
+    used_prov = "CPUExecutionProvider"
     if mode in ("face_blur_landmarks", "seg_pose"):
         if mode == "seg_pose" or MODELS["seg"]["path"].is_file():
-            cls_map, probs, cur_bbox = _run_seg(rgb)
+            cls_256, probs_256, cur_bbox, seg_prov = _run_seg(rgb, device=dev, device_id=dev_id, extra_dirs=extra_dirs)
+            if seg_prov == "CUDAExecutionProvider":
+                used_prov = seg_prov
     bbox = _smooth_bbox(prev_bbox, cur_bbox)
 
-    pts, scores = _run_dwpose(rgb, bbox=bbox)
+    pts, scores, pose_prov = _run_dwpose(rgb, bbox=bbox, device=dev, device_id=dev_id, extra_dirs=extra_dirs)
+    if pose_prov == "CUDAExecutionProvider":
+        used_prov = pose_prov
+    info["provider"] = used_prov
     info["person"] = bool(np.any(scores[:17] > float(opts.get("kp_thresh", 0.25))))
     info["face"] = bool(np.any(scores[23:91] > float(opts.get("kp_thresh", 0.25))))
 
@@ -436,12 +612,12 @@ def _render_frame(rgb, mode, opts, prev_bbox=None, yunet_box=None):
         setting = face_blur.parse(opts.get("blur_level", "3")) or 3
         div = face_blur.level_divisor(4.0 if setting == "auto" else float(setting))
         blurred = False
-        if probs is not None:
+        if probs_256 is not None:
             blur_hair = bool(opts.get("blur_hair", True))
-            raw_mask = probs[:, :, 3] + (probs[:, :, 1] if blur_hair else 0.0)
-            rad = max(4, round(min(h, w) / 48))
-            soft_mask = face_blur._box_blur(face_blur._box_blur(raw_mask.astype(np.float32), rad, 0), rad, 1)
-            blurred = _blur_with_soft_mask(out, soft_mask, div)
+            raw_mask_256 = probs_256[:, :, 3] + (probs_256[:, :, 1] if blur_hair else 0.0)
+            rad = max(2, round(256 / 48))
+            soft_mask_256 = face_blur._box_blur(face_blur._box_blur(raw_mask_256.astype(np.float32), rad, 0), rad, 1)
+            blurred = _blur_with_soft_mask_256(out, soft_mask_256, div)
         if not blurred and info["face"]:
             fpts = pts[23:91][scores[23:91] > 0.2]
             if len(fpts) >= 4:
@@ -455,16 +631,29 @@ def _render_frame(rgb, mode, opts, prev_bbox=None, yunet_box=None):
     if mode == "seg_pose":
         alpha = float(opts.get("mask_alpha", 0.78))
         alpha = min(1.0, max(0.2, alpha))
-        overlay = out.astype(np.float32)
-        if cls_map is not None:
+        if cls_256 is not None:
             # 1=头发(红) 3=脸部(绿) 2/4/5=身体与衣物(蓝)
-            m_hair = (cls_map == 1)
-            m_face = (cls_map == 3)
-            m_body = (cls_map == 2) | (cls_map == 4) | (cls_map == 5)
-            for m, col in ((m_hair, (210.0, 50.0, 45.0)), (m_face, (60.0, 190.0, 55.0)), (m_body, (50.0, 90.0, 195.0))):
-                if np.any(m):
-                    overlay[m] = overlay[m] * (1.0 - alpha) + np.array(col, dtype=np.float32) * alpha
-        out = np.clip(overlay + 0.5, 0, 255).astype(np.uint8)
+            yi = (np.arange(h, dtype=np.int32) * 256) // max(1, h)
+            xi = (np.arange(w, dtype=np.int32) * 256) // max(1, w)
+            cls_map = cls_256[yi[:, None], xi[None, :]]
+            fg = cls_map > 0
+            if np.any(fg):
+                lut = np.array(
+                    [
+                        [0.0, 0.0, 0.0],
+                        [210.0, 50.0, 45.0],
+                        [50.0, 90.0, 195.0],
+                        [60.0, 190.0, 55.0],
+                        [50.0, 90.0, 195.0],
+                        [50.0, 90.0, 195.0],
+                    ],
+                    dtype=np.float32,
+                )
+                out[fg] = np.clip(
+                    out[fg].astype(np.float32) * np.float32(1.0 - alpha) + lut[cls_map[fg]] * np.float32(alpha) + np.float32(0.5),
+                    0,
+                    255,
+                ).astype(np.uint8)
         _draw_pose(out, pts, scores, opts)
         return out, bbox, info
 
@@ -512,6 +701,15 @@ def preview_frame(src, mode, opts, t_sec, meta, out_dir):
     return {"orig": str(orig_p), "proc": str(proc_p), "info": info}
 
 
+def _fmt_eta(sec):
+    """格式化剩余秒数为简短中文时长。"""
+    sec = max(0, int(round(sec)))
+    if sec < 60:
+        return f"{sec} 秒"
+    m, s = divmod(sec, 60)
+    return f"{m} 分 {s:02d} 秒"
+
+
 def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=None):
     """流式处理整段（或截取片段）视频并写出 H.264 MP4，保留原音轨。"""
     if mode not in MODES:
@@ -522,6 +720,7 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
 
     # 纯脸部模糊且未指定起止裁切时，直接走已有两遍平滑的 face_blur.blur_video
     if mode == "face_blur" and start in (None, "") and end in (None, ""):
+        t0_fb = time.time()
         res, st = face_blur.blur_video(
             src, out, opts.get("blur_level", "auto"), meta,
             log=(lambda msg: progress_cb(0, int(meta.get("duration", 0) * float(meta.get("fps") or 24)), msg))
@@ -529,7 +728,15 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
         )
         if res == str(src):
             raise RuntimeError("视频里没有检测到人脸，未生成新文件")
-        return {"out": str(out), "frames": st.get("frames", 0), "found": st.get("found", 0)}
+        elapsed_fb = time.time() - t0_fb
+        frames_fb = st.get("frames", 0)
+        return {
+            "out": str(out),
+            "frames": frames_fb,
+            "found": st.get("found", 0),
+            "elapsed": round(elapsed_fb, 1),
+            "avg_ms": round(elapsed_fb * 1000.0 / frames_fb, 1) if frames_fb > 0 else 0.0,
+        }
 
     np, _ = _libs()
     w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
@@ -561,7 +768,9 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
     prev_bbox = None
     idx = 0
     found_cnt = 0
+    last_prov = "CPUExecutionProvider"
     t0 = time.time()
+    t_after_first = None
     cancelled = False
     try:
         while True:
@@ -573,12 +782,23 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
                 break
             rgb = np.frombuffer(buf, np.uint8).reshape(h, w, 3).copy()
             proc, prev_bbox, info = _render_frame(rgb, mode, opts, prev_bbox=prev_bbox)
+            if info.get("provider"):
+                last_prov = info["provider"]
             if info.get("face") or info.get("person"):
                 found_cnt += 1
             enc.stdin.write(proc.tobytes())
             idx += 1
+            if idx == 1:
+                t_after_first = time.time()
             if progress_cb and (idx == 1 or idx % 4 == 0):
-                progress_cb(idx, max(est_total, idx), f"已处理 {idx}" + (f"/{est_total} 帧" if est_total else " 帧"))
+                now = time.time()
+                avg_s = (now - t_after_first) / (idx - 1) if (idx > 1 and t_after_first is not None) else (now - t0)
+                avg_ms = avg_s * 1000.0
+                dev_tag = "CUDA" if last_prov == "CUDAExecutionProvider" else "CPU"
+                msg = (f"已处理 {idx}/{est_total} 帧" if est_total else f"已处理 {idx} 帧") + f" · {dev_tag} · 平均 {avg_ms:.0f} ms/帧"
+                if est_total and idx < est_total:
+                    msg += f" · 预计剩余 {_fmt_eta(avg_s * (est_total - idx))}"
+                progress_cb(idx, max(est_total, idx), msg)
     finally:
         dec.stdout.close()
         try:
@@ -588,10 +808,151 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
         dec.wait()
         err = enc.stderr.read().decode("utf-8", "replace") if enc.stderr else ""
         enc.wait()
+        release_sessions()
 
     if cancelled:
         Path(out).unlink(missing_ok=True)
         raise RuntimeError("已取消预处理")
     if not Path(out).is_file() or Path(out).stat().st_size < 1000:
         raise RuntimeError("写出预处理视频失败：" + err[-200:])
-    return {"out": str(out), "frames": idx, "found": found_cnt, "elapsed": round(time.time() - t0, 1)}
+    elapsed = time.time() - t0
+    return {
+        "out": str(out),
+        "frames": idx,
+        "found": found_cnt,
+        "elapsed": round(elapsed, 1),
+        "avg_ms": round(elapsed * 1000.0 / idx, 1) if idx > 0 else 0.0,
+        "provider": last_prov,
+    }
+
+
+def _subproc_env():
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def run_preview_subprocess(src, mode, opts, t_sec, meta, out_dir):
+    """在独立短生命周期子进程中执行单帧预览，结束后由操作系统彻底回收 CUDA 上下文显存。"""
+    import json
+    payload = json.dumps({
+        "src": str(src), "mode": mode, "opts": opts or {},
+        "t_sec": float(t_sec or 0.0), "meta": meta or {}, "out_dir": str(out_dir),
+    }, ensure_ascii=False).encode("utf-8")
+    p = subprocess.run(
+        [sys.executable, "-u", str(Path(__file__).resolve()), "--worker", "preview"],
+        input=payload, capture_output=True, creationflags=NOWIN, env=_subproc_env(),
+    )
+    out_txt = p.stdout.decode("utf-8", "replace")
+    err_txt = p.stderr.decode("utf-8", "replace")
+    for ln in reversed(out_txt.splitlines()):
+        if ln.startswith("DONE "):
+            return json.loads(ln[5:])
+        if ln.startswith("ERR "):
+            raise RuntimeError(json.loads(ln[4:]).get("error") or "预览失败")
+    raise RuntimeError("预览子进程异常退出：" + (err_txt or out_txt)[-300:])
+
+
+def run_process_subprocess(src, out, mode, opts, meta, progress_cb=None, cancel_check=None):
+    """在独立短生命周期子进程中执行整段预处理，结束后立即退出以 100% 释放 CUDA 显存。"""
+    import json
+    payload = json.dumps({
+        "src": str(src), "out": str(out), "mode": mode,
+        "opts": opts or {}, "meta": meta or {},
+    }, ensure_ascii=False).encode("utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-u", str(Path(__file__).resolve()), "--worker", "process"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=NOWIN, env=_subproc_env(),
+    )
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    result = None
+    err_msg = None
+    cancelled = False
+    try:
+        for raw in proc.stdout:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            ln = raw.decode("utf-8", "replace").strip()
+            if ln.startswith("PROG "):
+                if progress_cb:
+                    d = json.loads(ln[5:])
+                    progress_cb(d["done"], d["total"], d["msg"])
+            elif ln.startswith("DONE "):
+                result = json.loads(ln[5:])
+            elif ln.startswith("ERR "):
+                err_msg = json.loads(ln[4:]).get("error") or "预处理失败"
+        if not cancelled and cancel_check and cancel_check():
+            cancelled = True
+    finally:
+        if cancelled:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        stderr_txt = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+        rc = proc.wait()
+
+    if cancelled:
+        Path(out).unlink(missing_ok=True)
+        raise RuntimeError("已取消预处理")
+    if err_msg:
+        raise RuntimeError(err_msg)
+    if rc != 0 or result is None:
+        raise RuntimeError("预处理子进程异常退出：" + stderr_txt[-300:])
+    return result
+
+
+def _worker_main(argv):
+    import json
+    if len(argv) < 2 or argv[0] != "--worker":
+        return 2
+    action = argv[1]
+    try:
+        req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        if action == "preview":
+            res = preview_frame(
+                req["src"], req["mode"], req.get("opts") or {},
+                req.get("t_sec", 0.0), req.get("meta") or {}, req["out_dir"],
+            )
+            sys.stdout.write("DONE " + json.dumps(res, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            return 0
+        if action == "process":
+            def _on_prog(done, total, msg):
+                sys.stdout.write("PROG " + json.dumps({"done": done, "total": total, "msg": msg}, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+            res = process_video(
+                req["src"], req["out"], req["mode"], req.get("opts") or {},
+                req.get("meta") or {}, progress_cb=_on_prog,
+            )
+            sys.stdout.write("DONE " + json.dumps(res, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            return 0
+        raise ValueError(f"未知 worker 模式：{action}")
+    except Exception as e:
+        sys.stdout.write("ERR " + json.dumps({"error": str(e)}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_worker_main(sys.argv[1:]))

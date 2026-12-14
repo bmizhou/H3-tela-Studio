@@ -682,7 +682,7 @@ function guideAudioEntries(t = tab) {
   let vi = rm.filter(x => x.kind === 'video').length;
   let ai = rm.filter(x => x.kind === 'audio').length;
   const out = [];
-  const vidKeys = t === 'repair' ? ['refvid'] : ['video', 'vids'];
+  const vidKeys = t === 'repair' ? ((s.assets.refvid || []).length ? ['refvid'] : ['video']) : ['video', 'vids'];
   for (const key of vidKeys) {
     for (const x of (s.assets[key] || [])) {
       vi++;
@@ -700,9 +700,10 @@ function tokens(t = tab) {
   let pi = rm.filter(x => x.kind === 'image').length;
   let vi = rm.filter(x => x.kind === 'video').length;
   let ai = rm.filter(x => x.kind === 'audio').length + ga.length;
+  const hasExtRef = t === 'repair' && (s.assets.refvid || []).length > 0;
   for (const sl of TABS[t].slots) {
     out[sl.key] = s.assets[sl.key].map(x => sl.plain ? sl.plain : sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
-      : (t === 'repair' && sl.key === 'video') ? '待修补'
+      : (t === 'repair' && sl.key === 'video') ? (hasExtRef ? '待修补' : `Video ${++vi}`)
       : (t === 'stitch' && sl.key === 'video_a') ? '视频 1'
       : (t === 'stitch' && sl.key === 'video_b') ? '视频 2'
       : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : `Audio ${++ai}`);
@@ -2048,6 +2049,12 @@ function renderStage() {
   st.classList.toggle('duo', $$('.pane', st).length === 2); st.classList.toggle('has-res', !!res); st.dataset.tab = tab;
   const ambEl = $('#amb'); if (amb) ambEl.style.backgroundImage = `url('${fileUrl(amb)}')`; ambEl.classList.toggle('on', !!amb);
   bindStage(guide);
+  if (hasGuideStage && cur && cur.path && !cur.strip && !cur._stripReq) {
+    cur._stripReq = true;
+    api('/api/strip', { path: cur.path }).then(r => {
+      if (r && r.ok && r.strip) { cur.strip = r.strip; save(); if (guideOf() && guideOf().path === cur.path) renderStage(); }
+    }).catch(() => { });
+  }
   renderResbar(h);
   const sw = $('#stitchSwap'); if (sw) sw.onclick = () => { const tmp = s.assets.video_a; s.assets.video_a = s.assets.video_b; s.assets.video_b = tmp; save(); renderAssets(); renderStage(); renderComposerBar(); };
   const cp = $('#clrPrev'); if (cp) cp.onclick = () => { sel[tab] = '-'; save(); renderStage(); renderDock(true); };   // '-' = 特意清空，切换页面回来也不自动选最新的
@@ -2294,16 +2301,8 @@ async function openRepairModal(h) {
       .filter(p => /\.(png|jpe?g|webp|bmp|gif)$/i.test(p))
       .map(p => ({ path: p, name: baseName(p), kind: 'image' }));
   }
-  // 动作参考视频（保留裁剪起始偏移量）
-  const refOffset = +(h.trim && h.trim.start) || +(h.repair && h.repair.ref_offset) || 0;
-  if (f.assets && Array.isArray(f.assets.refvid) && f.assets.refvid[0]) {
-    next.assets.refvid = [{ ...deep(f.assets.refvid[0]), refOffset }];
-  } else if (h.tab !== 'repair' && f.assets && Array.isArray(f.assets.video) && f.assets.video[0]) {
-    next.assets.refvid = [{ ...deep(f.assets.video[0]), refOffset }];
-  } else if ((h.trim && h.trim.path) || (h.repair && h.repair.ref_video)) {
-    const rp = (h.trim && h.trim.path) || h.repair.ref_video;
-    next.assets.refvid = [{ path: rp, name: baseName(rp), kind: 'video', refOffset }];
-  }
+  // 默认以待修补视频自身作为 <Video 1> 与 <Audio 1>，避免多层嵌套时引用失效或偏移错位的旧原片
+  next.assets.refvid = [];
   ST.repair = next;
   sel.repair = '-';
   closePop(); closeSheet();
@@ -5082,7 +5081,8 @@ async function moveJob(id, dir) {
   poll();
 }
 
-function renderTaskCenter() {
+let _tcSig = '';
+function renderTaskCenter(force) {
   const root = $('#viewTasks');
   if (!root || page !== 'tasks') return;
   const cur = STATUS.current || null;
@@ -5105,6 +5105,17 @@ function renderTaskCenter() {
   }).slice(0, 60) : [];
 
   const lm = _lastLiveMeta || {};
+  const sig = JSON.stringify([
+    _tc.mode, _tc.status,
+    cur ? [cur.id, cur.status, cur.stage, Math.round(lm.barPct ?? -1), lm.winTagText || '', lm.eta || '', cur.preview_seq || 0, Math.floor((cur.elapsed || 0) / 2)] : null,
+    queue.map(j => j.id),
+    hist.slice(0, 60).map(h => `${h.id}:${h.status}`),
+  ]);
+  if (!force && sig === _tcSig && root.children.length) return;
+  _tcSig = sig;
+  const prevRootScroll = root.scrollTop;
+  const oldBody = $('.pv-body', root);
+  const prevBodyScroll = oldBody ? oldBody.scrollTop : 0;
   const runCardHtml = curMatch ? `
     <div class="tc-run">
       <div class="tc-run-top">
@@ -5198,13 +5209,17 @@ function renderTaskCenter() {
       ${showHist ? `<div class="tc-sec"><h3 class="tc-sec-h">近期 H3 记录 <span class="cnt">${hList.length}</span></h3>${hHtml}</div>` : ''}
     </div>`;
 
+  root.scrollTop = prevRootScroll;
+  const newBody = $('.pv-body', root);
+  if (newBody) newBody.scrollTop = prevBodyScroll;
+
   if ($('#tcCancelAll', root)) $('#tcCancelAll', root).onclick = () => cancelAll();
   if ($('#tcCancelCur', root) && curMatch) $('#tcCancelCur', root).onclick = () => cancelJob(curMatch.id);
   const goStage = () => { if (!curMatch) return; sel[curMatch.tab] = '-'; save(); switchTab(curMatch.tab); };
   if ($('#tcGoStage', root)) $('#tcGoStage', root).onclick = goStage;
   if ($('#tcRunPv', root)) $('#tcRunPv', root).onclick = goStage;
-  root.querySelectorAll('[data-tm]').forEach(b => b.onclick = () => { _tc.mode = b.dataset.tm; renderTaskCenter(); });
-  root.querySelectorAll('[data-ts]').forEach(b => b.onclick = () => { _tc.status = b.dataset.ts; renderTaskCenter(); });
+  root.querySelectorAll('[data-tm]').forEach(b => b.onclick = () => { _tc.mode = b.dataset.tm; renderTaskCenter(true); });
+  root.querySelectorAll('[data-ts]').forEach(b => b.onclick = () => { _tc.status = b.dataset.ts; renderTaskCenter(true); });
   root.querySelectorAll('[data-mv]').forEach(b => b.onclick = () => moveJob(b.dataset.jid, b.dataset.mv));
   root.querySelectorAll('[data-cx]').forEach(b => b.onclick = () => cancelJob(b.dataset.cx));
   root.querySelectorAll('[data-open-h]').forEach(b => b.onclick = () => {
@@ -5215,6 +5230,6 @@ function renderTaskCenter() {
     const id = b.dataset.delH;
     await api('/api/history/delete', { id, file: false });
     await loadHist();
-    renderTaskCenter();
+    renderTaskCenter(true);
   });
 }

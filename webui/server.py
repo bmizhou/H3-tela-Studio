@@ -3497,10 +3497,14 @@ def run_job(job):
                     seg_req["cfg"] = 1
                     seg_req.pop("prompt_neg", None)
                 seg_refs = list(base_refs)
-                if ref_vid and Path(ref_vid).is_file():
-                    t_s = max(0.0, min(max(0.0, ref_dur - 0.5), ref_offset + seg["clip_start"]))
-                    t_e = min(ref_dur, t_s + seg["total_f"] / 24.0 + 0.05)
-                    clipped_ref = trim_video(ref_vid, t_s, t_e, f"{job['id']}_rv{seg_i}", need=seg["total_f"] / 24.0)
+                use_ext_ref = bool(ref_vid and Path(ref_vid).is_file())
+                guide_src = ref_vid if use_ext_ref else cur_video
+                guide_dur = ref_dur if use_ext_ref else float(rp["orig_dur"])
+                guide_off = ref_offset if use_ext_ref else 0.0
+                if guide_src and Path(guide_src).is_file():
+                    t_s = max(0.0, min(max(0.0, guide_dur - 0.5), guide_off + seg["clip_start"]))
+                    t_e = min(guide_dur, t_s + seg["total_f"] / 24.0 + 0.05)
+                    clipped_ref = trim_video(guide_src, t_s, t_e, f"{job['id']}_rv{seg_i}", need=seg["total_f"] / 24.0)
                     seg_temps.append(clipped_ref)
                     seg_refs.insert(0, clipped_ref)
                     if (probe(clipped_ref) or {}).get("audio"):
@@ -4419,6 +4423,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "截帧失败"}, 500)
         label = {"first": "首帧", "last": "末帧"}.get(at, f"{float(at):.1f}s")
         return self.send_json({"ok": True, **register_input(out, f"{label} · {src.name}", "image", origin="frame")})
+
+    def post_api_strip(self):
+        """为任意已有视频（如历史成片）按需生成时间轴缩略胶片条，避免轨道黑屏。"""
+        body = self.read_json()
+        src = safe_file(body.get("path", ""))
+        if not src or kind_of(str(src)) != "video":
+            return self.send_json({"ok": False, "error": "视频不存在"}, 404)
+        dur = float((probe(src) or {}).get("duration") or 0)
+        strip = make_strip(src, dur)
+        return self.send_json({"ok": bool(strip), "strip": strip})
 
     def post_api_serve_start(self):
         body = self.read_json()

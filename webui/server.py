@@ -3,8 +3,10 @@
 
 启停 tela serve、素材上传与素材库、视频截取与截帧、任务队列、进度、历史、设置、GPU 状态。
 """
+import copy
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import random
@@ -2073,7 +2075,7 @@ def stage_from_log(lines, prev):
             stage = "收尾"
         elif low.startswith("decode") or ("video_vae loaded" in low and stage == "采样") or "vae_decode" in low:
             stage = "解码"
-        elif "sampl" in low or re.search(r"\bstep\s*\d+", low):
+        elif "window_step" in low or "sampl" in low or re.search(r"\bstep[\s=]+\d+", low):
             stage = "采样"
         elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low or low.startswith("refmod "):
             stage = "编码" if stage in ("准备", "编码") else stage
@@ -2494,6 +2496,267 @@ def _merge_relay_videos(entries, out):
     if not Path(out).exists():
         raise RuntimeError(r.stderr.decode("utf-8", "replace")[-200:])
     return str(out)
+
+
+def _build_sandwich_canvas_and_mask(src_mp4, w, h, clip_start, lead_f, bad_f, tail_f, total_f, jid):
+    """坏段局部夹心重绘：截取 [clip_start, clip_start + total_f/24] 作为底片，生成黑(前缓冲)-白(坏段)-黑(后缓冲)时间轴遮罩。"""
+    w = max(64, int(w) - int(w) % 2)
+    h = max(64, int(h) - int(h) % 2)
+    canvas = CACHE / f"repair_canvas_{jid[:8]}.mp4"
+    mask = CACHE / f"repair_mask_{jid[:8]}.mp4"
+    canvas.unlink(missing_ok=True)
+    mask.unlink(missing_ok=True)
+    pad_dur = max(1.0, (total_f + 24) / 24.0)
+    fc_canvas = (
+        f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
+        f"trim=end_frame={total_f},setpts=PTS-STARTPTS[v]"
+    )
+    r1 = run(["ffmpeg", "-y", "-v", "error", "-ss", f"{float(clip_start):.3f}", "-t", f"{pad_dur:.3f}", "-i", str(src_mp4),
+              "-filter_complex", fc_canvas, "-map", "[v]", "-r", "24",
+              "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(canvas)], timeout=600)
+    if not canvas.exists() or canvas.stat().st_size == 0:
+        raise RuntimeError(f"局部修补生成底片失败：{r1.stderr.decode('utf-8', 'replace')[-200:]}")
+    parts, labels = [], []
+    if lead_f > 0:
+        parts.append(f"color=c=black:s={w}x{h}:r=24:d={(lead_f + 4) / 24.0:.3f},trim=end_frame={lead_f},setpts=PTS-STARTPTS[m0]")
+        labels.append("[m0]")
+    rem_bad = max(1, min(bad_f, total_f - lead_f))
+    parts.append(f"color=c=white:s={w}x{h}:r=24:d={(rem_bad + 4) / 24.0:.3f},trim=end_frame={rem_bad},setpts=PTS-STARTPTS[m1]")
+    labels.append("[m1]")
+    rem_tail = max(0, total_f - lead_f - rem_bad)
+    if rem_tail > 0:
+        parts.append(f"color=c=black:s={w}x{h}:r=24:d={(rem_tail + 4) / 24.0:.3f},trim=end_frame={rem_tail},setpts=PTS-STARTPTS[m2]")
+        labels.append("[m2]")
+    if len(labels) == 1:
+        fc_mask = parts[0].replace("[m1]", "[m]")
+    else:
+        fc_mask = ";".join(parts) + f";{''.join(labels)}concat=n={len(labels)}:v=1:a=0,trim=end_frame={total_f},setpts=PTS-STARTPTS[m]"
+    r2 = run(["ffmpeg", "-y", "-v", "error", "-filter_complex", fc_mask, "-map", "[m]", "-r", "24",
+              "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(mask)], timeout=300)
+    if not mask.exists() or mask.stat().st_size == 0:
+        canvas.unlink(missing_ok=True)
+        raise RuntimeError(f"局部修补生成遮罩失败：{r2.stderr.decode('utf-8', 'replace')[-200:]}")
+    return canvas, mask
+
+
+def _splice_repair_video(orig_mp4, patch_mp4, clip_start, clip_end, orig_dur, out_mp4):
+    """把重绘好的局部片段 [clip_start, clip_end] 拼回原长视频，前后好画面与原音轨完整保留。"""
+    m0 = probe(orig_mp4)
+    w = max(64, int(m0.get("width") or 0) - int(m0.get("width") or 0) % 2)
+    h = max(64, int(m0.get("height") or 0) - int(m0.get("height") or 0) % 2)
+    has_audio = bool(m0.get("audio"))
+    patch_dur = max(0.1, float(clip_end) - float(clip_start))
+    segs, labels = [], []
+    if clip_start > 0.04:
+        segs.append(f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=start=0:end={clip_start:.4f},setpts=PTS-STARTPTS[vp0]")
+        labels.append("[vp0]")
+    segs.append(f"[1:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=start=0:end={patch_dur:.4f},setpts=PTS-STARTPTS[vp1]")
+    labels.append("[vp1]")
+    if orig_dur - clip_end > 0.04:
+        segs.append(f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=start={clip_end:.4f},setpts=PTS-STARTPTS[vp2]")
+        labels.append("[vp2]")
+    if len(labels) == 1:
+        fc = segs[0].replace("[vp1]", "[vout]")
+    else:
+        fc = ";".join(segs) + f";{''.join(labels)}concat=n={len(labels)}:v=1:a=0[vout]"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(orig_mp4), "-i", str(patch_mp4),
+           "-filter_complex", fc, "-map", "[vout]"]
+    if has_audio:
+        cmd += ["-map", "0:a:0?", "-c:a", "copy"]
+    cmd += ["-c:v", "libx264", "-crf", str(out_crf()), "-preset", "medium", "-pix_fmt", "yuv420p", "-shortest", str(out_mp4)]
+    r = run(cmd, timeout=3600)
+    if not Path(out_mp4).exists() or Path(out_mp4).stat().st_size == 0:
+        raise RuntimeError("拼回原长视频失败：" + r.stderr.decode("utf-8", "replace")[-240:])
+    return str(out_mp4)
+
+
+def _concat_stitch_videos(vid_a, vid_b, out_mp4):
+    """把前后两段视频统一成前段分辨率和 24fps 并顺序拼合，保留音轨（单侧无声时补静音），供接缝重绘使用。"""
+    ma = probe(vid_a)
+    mb = probe(vid_b)
+    dur_a = float(ma.get("duration") or 0)
+    dur_b = float(mb.get("duration") or 0)
+    w = max(64, int(ma.get("width") or 0) - int(ma.get("width") or 0) % 2)
+    h = max(64, int(ma.get("height") or 0) - int(ma.get("height") or 0) % 2)
+    if dur_a < 0.5 or dur_b < 0.5 or not w or not h:
+        raise RuntimeError("读不到两段待拼接视频的时长或尺寸")
+    ha, hb = bool(ma.get("audio")), bool(mb.get("audio"))
+    va = f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[va]"
+    vb = f"[1:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[vb]"
+    if ha or hb:
+        aa = "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[aa]" if ha else f"anullsrc=r=48000:cl=stereo,atrim=duration={dur_a:.4f},asetpts=PTS-STARTPTS[aa]"
+        ab = "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[ab]" if hb else f"anullsrc=r=48000:cl=stereo,atrim=duration={dur_b:.4f},asetpts=PTS-STARTPTS[ab]"
+        fc = f"{va};{vb};{aa};{ab};[va][aa][vb][ab]concat=n=2:v=1:a=1[vout][aout]"
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(vid_a), "-i", str(vid_b),
+               "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]",
+               "-r", "24", "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "192k", str(out_mp4)]
+    else:
+        fc = f"{va};{vb};[va][vb]concat=n=2:v=1:a=0[vout]"
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(vid_a), "-i", str(vid_b),
+               "-filter_complex", fc, "-map", "[vout]",
+               "-r", "24", "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(out_mp4)]
+    r = run(cmd, timeout=1800)
+    if not Path(out_mp4).exists() or Path(out_mp4).stat().st_size == 0:
+        raise RuntimeError("合并两段原视频失败：" + r.stderr.decode("utf-8", "replace")[-240:])
+    mc = probe(out_mp4)
+    dur_total = float(mc.get("duration") or (dur_a + dur_b))
+    return str(out_mp4), dur_a, dur_b, dur_total, w, h
+
+
+def _build_repair_segments(orig_dur, raw_segs, pad):
+    """解析、排序、合并重叠坏段，并为每段计算夹心缓冲与对齐帧数（17k+5）。"""
+    parsed = []
+    for item in (raw_segs or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            s = float(item.get("start") if item.get("start") is not None else item.get("s", 0))
+            e = float(item.get("end") if item.get("end") is not None else item.get("e", orig_dur))
+        except (TypeError, ValueError):
+            raise RuntimeError("修补时间段参数格式不正确")
+        s = max(0.0, min(orig_dur - 0.2, s))
+        e = max(s, min(orig_dur, e))
+        if e - s < 0.2:
+            raise RuntimeError("坏段时长太短，请至少选择 0.2 秒以上")
+        parsed.append((s, e))
+    if not parsed:
+        raise RuntimeError("请至少选择一段需要修补的时间范围")
+    parsed.sort(key=lambda x: x[0])
+    merged = []
+    for s, e in parsed:
+        if merged and s <= merged[-1][1] + 0.05:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    segs = []
+    for start, end in merged:
+        clip_start = max(0.0, start - pad)
+        clip_end = min(orig_dur, end + pad)
+        lead_f = int(round((start - clip_start) * 24))
+        bad_f = max(4, int(round((end - start) * 24)))
+        tail_f = int(round((clip_end - end) * 24))
+        raw_f = lead_f + bad_f + tail_f
+        total_f = 5 + max(1, math.ceil((max(22, raw_f) - 5) / 17)) * 17
+        clip_end = min(orig_dur, clip_start + total_f / 24.0)
+        tail_f = max(0, total_f - lead_f - bad_f)
+        segs.append({
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "clip_start": round(clip_start, 3),
+            "clip_end": round(clip_end, 3),
+            "lead_f": lead_f,
+            "bad_f": bad_f,
+            "tail_f": tail_f,
+            "total_f": total_f,
+        })
+    return segs
+
+
+def make_repair_job(src, body):
+    """坏段局部夹心重绘任务（支持单段或多段）：逐段前后缓冲锁死原片并依次拼回，最终导出 1 份完整成片。"""
+    if not tela_caps()["new"]:
+        raise RuntimeError("当前 tela 内核不支持局部夹心重绘（需要支持 canvas/mask 的新版引擎）")
+    out_path = str(src.get("out") or "")
+    if src.get("status") != "done" or not out_path or not Path(out_path).is_file() or kind_of(out_path) != "video":
+        raise RuntimeError("只能对已完成的视频成片做局部修补")
+    meta = probe(out_path)
+    orig_dur = float(meta.get("duration") or 0)
+    w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    if orig_dur < 0.5 or not w or not h:
+        raise RuntimeError("读不到原成片的时长或尺寸")
+    try:
+        pad = max(0.3, min(4.0, float(body.get("pad") if body.get("pad") is not None else 1.5)))
+        denoise = max(0.2, min(1.0, float(body.get("denoise") if body.get("denoise") is not None else 1.0)))
+    except (TypeError, ValueError):
+        raise RuntimeError("修补参数格式不正确")
+    raw_segs = body.get("segments")
+    if not isinstance(raw_segs, list) or not raw_segs:
+        raw_segs = [{"start": body.get("start") or 0, "end": body.get("end") or orig_dur}]
+    segs = _build_repair_segments(orig_dur, raw_segs, pad)
+    first = segs[0]
+
+    req0 = src.get("request") or {}
+    fallback_prompt = str(src.get("prompt_sent") or req0.get("prompt") or "").strip()
+    prompt = str(body.get("prompt") if body.get("prompt") is not None else fallback_prompt).strip()
+    try:
+        seed = int(body.get("seed")) if str(body.get("seed") or "").strip() not in ("", "-1") else -1
+    except (TypeError, ValueError):
+        seed = -1
+    req = {
+        "prompt": prompt or fallback_prompt,
+        "frames": first["total_f"],
+        "size": f"{w - w % 2}x{h - h % 2}",
+        "seed": seed,
+        "audio": "none",
+    }
+    for k in ("sampler", "cfg", "steps", "prompt_neg"):
+        if req0.get(k) not in (None, ""):
+            req[k] = req0[k]
+    opts = [o for o in (req0.get("options") or []) if re.match(r"(knots|shift)=", str(o))]
+    if opts:
+        req["options"] = opts
+
+    pics = []
+    for r in req0.get("refs") or []:
+        b = ref_base(r)
+        if kind_of(b) == "image" and Path(b).is_file() and b not in pics:
+            pics.append(r)
+    ref_vid = str(body.get("ref_video") or "").strip()
+    orig_trim = src.get("trim") if isinstance(src.get("trim"), dict) else None
+    ref_offset = 0.0
+    if ref_vid:
+        if not Path(ref_vid).is_file():
+            raise RuntimeError("指定的动作参考视频不存在")
+    elif orig_trim and orig_trim.get("path") and Path(orig_trim["path"]).is_file():
+        ref_vid = str(orig_trim["path"])
+        ref_offset = float(orig_trim.get("start") or 0.0)
+    else:
+        for r in req0.get("refs") or []:
+            b = ref_base(r)
+            if kind_of(b) == "video" and Path(b).is_file():
+                ref_vid = b
+                break
+    if pics:
+        req["refs"] = list(pics)
+
+    return {
+        "id": uuid.uuid4().hex,
+        "tab": src.get("tab") or "ref",
+        "status": "queued",
+        "request": req,
+        "trim": None,
+        "cut": None,
+        "expand": False,
+        "profile": src.get("profile") or {},
+        "form": src.get("form"),
+        "refmods": src.get("refmods") or [],
+        "created_at": time.time(),
+        "thumb": src.get("poster"),
+        "repair": {
+            "src_id": src.get("id"),
+            "src_out": out_path,
+            "orig_dur": orig_dur,
+            "start": first["start"],
+            "end": first["end"],
+            "clip_start": first["clip_start"],
+            "clip_end": first["clip_end"],
+            "lead_f": first["lead_f"],
+            "bad_f": first["bad_f"],
+            "tail_f": first["tail_f"],
+            "total_f": sum(x["total_f"] for x in segs),
+            "segments": segs,
+            "count": len(segs),
+            "pad": pad,
+            "width": w - w % 2,
+            "height": h - h % 2,
+            "denoise": denoise,
+            "ref_video": ref_vid if (ref_vid and Path(ref_vid).is_file()) else "",
+            "ref_offset": ref_offset,
+        },
+    }
 
 
 def relay_done(job):
@@ -3040,7 +3303,7 @@ def run_job(job):
     job["status"] = "running"
     job["started_at"] = time.time()
     req = dict(job["request"])
-    names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "img": "生图"}
+    names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "repair": "视频局部重绘", "stitch": "视频拼接", "img": "生图"}
     log(f"开始任务 {job['id'][:6]} · {names.get(job['tab'], job['tab'])} · {req.get('frames') or 1} 帧 · {req.get('size') or '跟随素材'}")
     log("提示词：" + (req.get("prompt") or "").replace("\n", " ")[:120])
     if job.get("copy"):
@@ -3192,39 +3455,210 @@ def run_job(job):
     job["log_start"] = TELA.log_seq
     ext = ".png" if job["tab"] == "img" else ".mp4"
     out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}{ext}"
-    async_tmp = CACHE / f"tela_out_{job['id'][:10]}{ext}" if (ext == ".mp4" and caps.get("async_preview") and caps.get("allow_local_paths")) else None
-    if async_tmp is not None:
-        async_tmp.unlink(missing_ok=True)
-    req["out"] = str(async_tmp or out)
-    if ext == ".mp4" and "crf" not in req:
-        # 要裁尾巴的：tela 先无损出片，裁的时候按设置的 CRF 只压这一遍；不用裁的：tela 直接按设置的 CRF 出片
-        req["crf"] = 0 if job.get("cut") else out_crf()
-    job["request_sent"] = req
-    log("已发给 tela，开始生成…")
-    res = _run_render(job, req, ext)
-    if ch and req.get("first_frame") and not res.get("ok") and not job.get("cancel"):
-        log(f"带首帧生成失败（{res.get('error') or '未知错误'}），去掉首帧再试一次")
-        req.pop("first_frame", None)
-        job.pop("tela_video_id", None)
-        res = _run_render(job, req, ext)
-    if job.get("cancel"):
-        if async_tmp is not None:
-            async_tmp.unlink(missing_ok=True)
-        raise RuntimeError("已取消")
-    if not res.get("ok"):
-        if async_tmp is not None:
-            async_tmp.unlink(missing_ok=True)
-        err = res.get("error") or "tela 返回失败"
-        te = getattr(TELA, "opts", ("",))[0]
-        if te and re.search(r"text|encoder|qwen|tokeniz|embed|shape|tensor|safetensors|missing|not found", err, re.I):
-            err += f"。现在用的是自选文本编码器 {te}，多半是它加载不了，请在设置里换回默认"
-        raise RuntimeError(err)
-    if async_tmp is not None and async_tmp.is_file():
-        # 旧版 tela /v1/videos 的 ArtifactFile 会在退出或过期时删除 spec.out；先生成到 cache 再原子移进 outputs
+    if isinstance(job.get("repair"), dict):
+        rp = job["repair"]
+        segs = rp.get("segments") or [{
+            "start": rp["start"], "end": rp["end"],
+            "clip_start": rp["clip_start"], "clip_end": rp["clip_end"],
+            "lead_f": rp["lead_f"], "bad_f": rp["bad_f"],
+            "tail_f": rp["tail_f"], "total_f": rp["total_f"],
+        }]
+        n_segs = len(segs)
+        cur_video = str(rp["src_out"])
+        ref_vid = str(rp.get("ref_video") or "").strip()
+        ref_offset = float(rp.get("ref_offset") or 0.0)
+        ref_dur = float((probe(ref_vid) or {}).get("duration") or rp["orig_dur"]) if (ref_vid and Path(ref_vid).is_file()) else 0.0
+        base_refs = [r for r in (req.get("refs") or []) if kind_of(ref_base(r)) != "video"]
+        base_seed = int(req.get("seed") if req.get("seed") is not None else -1)
+        res = {"ok": True}
+        mid_temps = []
+        seg_briefs = [{"start": round(float(x["start"]), 2), "end": round(float(x["end"]), 2)} for x in segs]
         try:
-            os.replace(async_tmp, out)
-        except OSError:
-            shutil.move(str(async_tmp), str(out))
+            for seg_i, seg in enumerate(segs):
+                if job.get("cancel"):
+                    raise RuntimeError("已取消")
+                tag = f" ({seg_i + 1}/{n_segs})" if n_segs > 1 else ""
+                job["repair_seg"] = {"index": seg_i + 1, "total": n_segs, "start": round(float(seg["start"]), 2), "end": round(float(seg["end"]), 2), "frames": int(seg["total_f"]), "phase": "prep", "segments": seg_briefs}
+                job["progress"] = 0
+                job["preview_step"] = 0
+                job["stage"] = f"准备夹心遮罩{tag}"
+                canvas_mp4, mask_mp4 = _build_sandwich_canvas_and_mask(
+                    cur_video, rp["width"], rp["height"], seg["clip_start"],
+                    seg["lead_f"], seg["bad_f"], seg["tail_f"], seg["total_f"], f"{job['id']}_s{seg_i}"
+                )
+                seg_temps = [canvas_mp4, mask_mp4]
+                seg_req = copy.deepcopy(req)
+                seg_req["frames"] = seg["total_f"]
+                seg_req["size"] = f"{rp['width']}x{rp['height']}"
+                seg_req["audio"] = "none"
+                seg_req["seed"] = -1 if base_seed == -1 else base_seed + seg_i
+                if seg["total_f"] > 241 and not seg_req.get("window_frames"):
+                    seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
+                    seg_req["cfg"] = 1
+                    seg_req.pop("prompt_neg", None)
+                seg_refs = list(base_refs)
+                if ref_vid and Path(ref_vid).is_file():
+                    t_s = max(0.0, min(max(0.0, ref_dur - 0.5), ref_offset + seg["clip_start"]))
+                    t_e = min(ref_dur, t_s + seg["total_f"] / 24.0 + 0.05)
+                    clipped_ref = trim_video(ref_vid, t_s, t_e, f"{job['id']}_rv{seg_i}", need=seg["total_f"] / 24.0)
+                    seg_temps.append(clipped_ref)
+                    seg_refs.insert(0, clipped_ref)
+                    if (probe(clipped_ref) or {}).get("audio"):
+                        seg_req["audio"] = "forced"
+                if seg_refs:
+                    seg_req["refs"] = seg_refs
+                else:
+                    seg_req.pop("refs", None)
+                opts = [o for o in (seg_req.get("options") or []) if not re.match(r"(canvas|mask|denoise|facefix)=", str(o))]
+                opts += [f"canvas={ascii_path(canvas_mp4)}", f"mask={ascii_path(mask_mp4)}"]
+                if float(rp.get("denoise", 1.0)) < 0.999:
+                    opts.append(f"denoise={float(rp['denoise']):g}")
+                seg_req["options"] = opts
+                seg_out = CACHE / f"repair_seg_{job['id'][:8]}_{seg_i}.mp4"
+                seg_out.unlink(missing_ok=True)
+                seg_req["out"] = str(seg_out)
+                seg_req["crf"] = out_crf()
+                job["request_sent"] = seg_req
+                job.pop("tela_video_id", None)
+                job["win"] = None
+                job["log_start"] = TELA.log_seq
+                job["repair_seg"]["phase"] = "render"
+                job["stage"] = f"局部重绘{tag}"
+                log(f"局部夹心重绘{tag}：修补 {seg['start']:.1f}–{seg['end']:.1f}s（含前后缓冲 {seg['clip_start']:.1f}–{seg['clip_end']:.1f}s，共 {seg['total_f']} 帧）")
+                res = _run_render(job, seg_req, ".mp4")
+                if job.get("cancel"):
+                    seg_out.unlink(missing_ok=True)
+                    raise RuntimeError("已取消")
+                if not res.get("ok") or not seg_out.is_file():
+                    seg_out.unlink(missing_ok=True)
+                    raise RuntimeError(res.get("error") or "tela 返回失败")
+                job["repair_seg"]["phase"] = "splice"
+                job["progress"] = 100
+                job["stage"] = f"拼回原成片{tag}"
+                is_last = (seg_i == n_segs - 1)
+                next_vid = (OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}_repaired.mp4") if is_last else (CACHE / f"repair_mid_{job['id'][:8]}_{seg_i}.mp4")
+                log(f"局部夹心重绘{tag}完成，正在把 {seg['clip_start']:.1f}–{seg['clip_end']:.1f}s 拼回原视频…")
+                _splice_repair_video(cur_video, seg_out, seg["clip_start"], seg["clip_end"], rp["orig_dur"], next_vid)
+                seg_out.unlink(missing_ok=True)
+                for tp in seg_temps:
+                    try:
+                        Path(tp).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                if cur_video != str(rp["src_out"]):
+                    try:
+                        Path(cur_video).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                cur_video = str(next_vid)
+                if not is_last:
+                    mid_temps.append(cur_video)
+            out = Path(cur_video)
+        finally:
+            for tp in mid_temps:
+                if str(tp) != str(out):
+                    try:
+                        Path(tp).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+    elif isinstance(job.get("stitch"), dict):
+        st = job["stitch"]
+        raw_concat = CACHE / f"stitch_raw_{job['id'][:8]}.mp4"
+        seg_out = CACHE / f"stitch_seg_{job['id'][:8]}.mp4"
+        st_temps = [raw_concat, seg_out]
+        res = {"ok": True}
+        try:
+            job["stage"] = "合并原视频"
+            log(f"视频拼接：正在合并两段原视频（前尾 {st['seam_a']:.1f}s + 后首 {st['seam_b']:.1f}s = 过渡 {st['seam_a'] + st['seam_b']:.1f}s）…")
+            _, dur_a, dur_b, dur_total, w, h = _concat_stitch_videos(st["video_a"], st["video_b"], raw_concat)
+            if job.get("cancel"):
+                raise RuntimeError("已取消")
+            bad_start = max(0.0, dur_a - float(st["seam_a"]))
+            bad_end = min(dur_total, dur_a + float(st["seam_b"]))
+            seg = _build_repair_segments(dur_total, [{"start": bad_start, "end": bad_end}], float(st.get("pad") or 1.0))[0]
+            job["stage"] = "准备拼接遮罩"
+            canvas_mp4, mask_mp4 = _build_sandwich_canvas_and_mask(
+                raw_concat, w, h, seg["clip_start"],
+                seg["lead_f"], seg["bad_f"], seg["tail_f"], seg["total_f"], f"{job['id']}_st"
+            )
+            st_temps += [canvas_mp4, mask_mp4]
+            seg_req = copy.deepcopy(req)
+            seg_req["frames"] = seg["total_f"]
+            seg_req["size"] = f"{w}x{h}"
+            seg_req["audio"] = "none"
+            if seg["total_f"] > 241 and not seg_req.get("window_frames"):
+                seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
+                seg_req["cfg"] = 1
+                seg_req.pop("prompt_neg", None)
+            base_refs = [r for r in (seg_req.get("refs") or []) if kind_of(ref_base(r)) != "video"]
+            if base_refs:
+                seg_req["refs"] = base_refs
+            else:
+                seg_req.pop("refs", None)
+            opts = [o for o in (seg_req.get("options") or []) if not re.match(r"(canvas|mask|denoise|facefix)=", str(o))]
+            opts += [f"canvas={ascii_path(canvas_mp4)}", f"mask={ascii_path(mask_mp4)}"]
+            if float(st.get("denoise", 1.0)) < 0.999:
+                opts.append(f"denoise={float(st['denoise']):g}")
+            seg_req["options"] = opts
+            seg_out.unlink(missing_ok=True)
+            seg_req["out"] = str(seg_out)
+            seg_req["crf"] = out_crf()
+            job["request_sent"] = seg_req
+            job.pop("tela_video_id", None)
+            job["win"] = None
+            job["log_start"] = TELA.log_seq
+            job["stage"] = "重绘过渡片段"
+            log(f"视频拼接：重绘接缝 {seg['start']:.1f}–{seg['end']:.1f}s（含前后锁帧缓冲 {seg['clip_start']:.1f}–{seg['clip_end']:.1f}s，共 {seg['total_f']} 帧）")
+            res = _run_render(job, seg_req, ".mp4")
+            if job.get("cancel"):
+                raise RuntimeError("已取消")
+            if not res.get("ok") or not seg_out.is_file():
+                raise RuntimeError(res.get("error") or "tela 返回失败")
+            job["stage"] = "拼回完整成片"
+            final_out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}_stitched.mp4"
+            log(f"视频拼接：过渡重绘完成，正在拼回完整长视频（共 {dur_total:.1f}s）…")
+            _splice_repair_video(raw_concat, seg_out, seg["clip_start"], seg["clip_end"], dur_total, final_out)
+            out = final_out
+        finally:
+            for tp in st_temps:
+                try:
+                    Path(tp).unlink(missing_ok=True)
+                except Exception:
+                    pass
+    else:
+        async_tmp = CACHE / f"tela_out_{job['id'][:10]}{ext}" if (ext == ".mp4" and caps.get("async_preview") and caps.get("allow_local_paths")) else None
+        if async_tmp is not None:
+            async_tmp.unlink(missing_ok=True)
+        req["out"] = str(async_tmp or out)
+        if ext == ".mp4" and "crf" not in req:
+            # 要裁尾巴的：tela 先无损出片，裁的时候按设置的 CRF 只压这一遍；不用裁的：tela 直接按设置的 CRF 出片
+            req["crf"] = 0 if job.get("cut") else out_crf()
+        job["request_sent"] = req
+        log("已发给 tela，开始生成…")
+        res = _run_render(job, req, ext)
+        if ch and req.get("first_frame") and not res.get("ok") and not job.get("cancel"):
+            log(f"带首帧生成失败（{res.get('error') or '未知错误'}），去掉首帧再试一次")
+            req.pop("first_frame", None)
+            job.pop("tela_video_id", None)
+            res = _run_render(job, req, ext)
+        if job.get("cancel"):
+            if async_tmp is not None:
+                async_tmp.unlink(missing_ok=True)
+            raise RuntimeError("已取消")
+        if not res.get("ok"):
+            if async_tmp is not None:
+                async_tmp.unlink(missing_ok=True)
+            err = res.get("error") or "tela 返回失败"
+            te = getattr(TELA, "opts", ("",))[0]
+            if te and re.search(r"text|encoder|qwen|tokeniz|embed|shape|tensor|safetensors|missing|not found", err, re.I):
+                err += f"。现在用的是自选文本编码器 {te}，多半是它加载不了，请在设置里换回默认"
+            raise RuntimeError(err)
+        if async_tmp is not None and async_tmp.is_file():
+            # 旧版 tela /v1/videos 的 ArtifactFile 会在退出或过期时删除 spec.out；先生成到 cache 再原子移进 outputs
+            try:
+                os.replace(async_tmp, out)
+            except OSError:
+                shutil.move(str(async_tmp), str(out))
     req["out"] = str(out)
     job["result"] = res
     if out.exists():
@@ -3232,7 +3666,7 @@ def run_job(job):
         meta = {"v": 1, "tab": job["tab"], "prompt": job["request"].get("prompt"), "prompt_sent": job.get("prompt_sent"),
                 "expand": bool(job.get("expand")), "request": {k: v for k, v in req.items() if k != "out"},
                 "profile": prof, "trim": job.get("trim"), "cut": job.get("cut"), "blur": job.get("blur"), "form": job.get("form"),
-                "result": res, "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+                "repair": job.get("repair"), "stitch": job.get("stitch"), "result": res, "created": time.strftime("%Y-%m-%d %H:%M:%S")}
         try:
             if job.get("cut") and ext == ".mp4":
                 log(f"裁到选区长度 {float(job['cut']):.2f}s，并写入生成参数")
@@ -3469,7 +3903,7 @@ def worker():
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "relay", "copy", "blur", "blur_stats",
-                                       "created_at", "started_at", "render_started", "finished_at", "fix_of",
+                                       "created_at", "started_at", "render_started", "finished_at", "fix_of", "repair", "stitch",
                                        "inpaint", "refmods", "autofix", "extras", "ups_of")}
         rec["star"] = False
         with HIST_LOCK:
@@ -3513,16 +3947,20 @@ def job_brief(job):
     now = time.time()
     req = job["request"]
     pp = job.get("preview_path")
+    rp = job.get("repair") if isinstance(job.get("repair"), dict) else None
+    rp_segs = rp.get("segments") if rp else None
+    rp_count = len(rp_segs) if isinstance(rp_segs, list) and rp_segs else (1 if rp else 0)
     return {
         "id": job["id"], "tab": job["tab"], "status": job["status"], "stage": job.get("stage", ""),
         "progress": job.get("progress"), "preview_seq": job.get("preview_seq") or 0,
         "preview_step": job.get("preview_step") or 0, "preview_steps": job.get("preview_steps") or 0,
         "has_preview": bool(pp and Path(pp).is_file()),
-        "prompt": req.get("prompt", "")[:120], "frames": req.get("frames"), "size": req.get("size"),
+        "prompt": req.get("prompt", "")[:120], "frames": (rp.get("total_f") if rp and rp.get("total_f") else req.get("frames")), "size": req.get("size"),
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
         "thumb": job.get("thumb"), "chain": job.get("chain"), "relay": job.get("relay"),
         "steps": req_steps(req), "windowed": bool(req.get("window_frames")),
+        "repair_seg": job.get("repair_seg"), "repair_count": rp_count,
     }
 
 
@@ -4058,7 +4496,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _enqueue_job_body(self, body, resume_id=None, resume_meta=None):
         tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
-        if tab not in ("ref", "fl", "t2v", "img"):
+        if tab not in ("ref", "fl", "t2v", "repair", "stitch", "img"):
             return None, ("未知页面", 400)
         if not (req.get("prompt") or "").strip():
             return None, ("提示词不能为空", 400)
@@ -4067,12 +4505,121 @@ class Handler(BaseHTTPRequestHandler):
         for p in list(req.get("refs") or []) + [req.get("first_frame"), req.get("last_frame")]:
             if p and not Path(ref_base(p)).is_file():
                 return None, (f"素材不存在：{Path(ref_base(p)).name}", 400)
-        job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
+        trim_spec = body.get("trim")
+        cut_spec = body.get("cut")
+        repair_spec = None
+        repair_in = body.get("repair") if isinstance(body.get("repair"), dict) else None
+        if repair_in:
+            if not tela_caps()["new"]:
+                return None, ("当前 tela 内核不支持局部夹心重绘（需要支持 canvas/mask 的新版引擎）", 400)
+            src_out = str(repair_in.get("src_out") or "").strip()
+            if not src_out or not Path(src_out).is_file() or kind_of(src_out) != "video":
+                return None, ("待修补视频文件不存在或不是视频", 400)
+            meta = probe(src_out)
+            orig_dur = float(meta.get("duration") or 0)
+            w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+            if orig_dur < 0.5 or not w or not h:
+                return None, ("读不到待修补视频的时长或尺寸", 400)
+            try:
+                pad = max(0.3, min(4.0, float(repair_in.get("pad") if repair_in.get("pad") is not None else 1.5)))
+                denoise = max(0.2, min(1.0, float(repair_in.get("denoise") if repair_in.get("denoise") is not None else 1.0)))
+                raw_segs = repair_in.get("segments")
+                if not isinstance(raw_segs, list) or not raw_segs:
+                    raw_segs = [{"start": repair_in.get("start") or 0, "end": repair_in.get("end") or orig_dur}]
+                segs = _build_repair_segments(orig_dur, raw_segs, pad)
+            except (TypeError, ValueError, RuntimeError) as e:
+                return None, (str(e), 400)
+            first = segs[0]
+            req = dict(req)
+            req["frames"] = first["total_f"]
+            req["size"] = f"{w - w % 2}x{h - h % 2}"
+            req["audio"] = "none"
+            ref_vid = str(repair_in.get("ref_video") or "").strip()
+            if not ref_vid and isinstance(trim_spec, dict) and trim_spec.get("path"):
+                ref_vid = str(trim_spec["path"])
+            if ref_vid and not Path(ref_vid).is_file():
+                ref_vid = ""
+            if req.get("refs"):
+                req["refs"] = [r for r in req["refs"] if kind_of(ref_base(r)) != "video"]
+            trim_spec = None
+            cut_spec = None
+            repair_spec = {
+                "src_out": src_out,
+                "orig_dur": orig_dur,
+                "start": first["start"],
+                "end": first["end"],
+                "clip_start": first["clip_start"],
+                "clip_end": first["clip_end"],
+                "lead_f": first["lead_f"],
+                "bad_f": first["bad_f"],
+                "tail_f": first["tail_f"],
+                "total_f": sum(x["total_f"] for x in segs),
+                "segments": segs,
+                "count": len(segs),
+                "pad": pad,
+                "width": w - w % 2,
+                "height": h - h % 2,
+                "denoise": denoise,
+                "ref_video": ref_vid,
+                "ref_offset": float(repair_in.get("ref_offset") or 0.0),
+            }
+        stitch_spec = None
+        stitch_in = body.get("stitch") if isinstance(body.get("stitch"), dict) else None
+        if stitch_in:
+            if not tela_caps()["new"]:
+                return None, ("当前 tela 内核不支持视频拼接重绘（需要支持 canvas/mask 的新版引擎）", 400)
+            va = str(stitch_in.get("video_a") or "").strip()
+            vb = str(stitch_in.get("video_b") or "").strip()
+            if not va or not Path(va).is_file() or kind_of(va) != "video":
+                return None, ("前段视频（视频 1）不存在或不是视频", 400)
+            if not vb or not Path(vb).is_file() or kind_of(vb) != "video":
+                return None, ("后段视频（视频 2）不存在或不是视频", 400)
+            ma, mb = probe(va), probe(vb)
+            dur_a, dur_b = float(ma.get("duration") or 0), float(mb.get("duration") or 0)
+            w, h = int(ma.get("width") or 0), int(ma.get("height") or 0)
+            if dur_a < 0.5 or dur_b < 0.5 or not w or not h:
+                return None, ("读不到两段待拼接视频的时长或尺寸", 400)
+            try:
+                seam = max(0.3, min(4.0, float(stitch_in.get("seam") if stitch_in.get("seam") is not None else 1.5)))
+                pad = max(0.3, min(3.0, float(stitch_in.get("pad") if stitch_in.get("pad") is not None else 1.0)))
+                denoise = max(0.2, min(1.0, float(stitch_in.get("denoise") if stitch_in.get("denoise") is not None else 1.0)))
+            except (TypeError, ValueError) as e:
+                return None, (str(e), 400)
+            seam_a = min(seam, max(0.2, dur_a))
+            seam_b = min(seam, max(0.2, dur_b))
+            dur_total = dur_a + dur_b
+            seg = _build_repair_segments(dur_total, [{"start": max(0.0, dur_a - seam_a), "end": min(dur_total, dur_a + seam_b)}], pad)[0]
+            req = dict(req)
+            req["frames"] = seg["total_f"]
+            req["size"] = f"{w - w % 2}x{h - h % 2}"
+            req["audio"] = "none"
+            if req.get("refs"):
+                req["refs"] = [r for r in req["refs"] if kind_of(ref_base(r)) != "video"]
+            trim_spec = None
+            cut_spec = None
+            stitch_spec = {
+                "video_a": va,
+                "video_b": vb,
+                "dur_a": dur_a,
+                "dur_b": dur_b,
+                "dur_total": dur_total,
+                "seam": seam,
+                "seam_a": seam_a,
+                "seam_b": seam_b,
+                "pad": pad,
+                "denoise": denoise,
+                "width": w - w % 2,
+                "height": h - h % 2,
+                "total_f": seg["total_f"],
+            }
+        job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": trim_spec, "cut": cut_spec, "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
                "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
                "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None,
                "relay": body.get("relay") if isinstance(body.get("relay"), dict) else None, "copy": bool(body.get("copy")),
                "inpaint": body.get("inpaint") if isinstance(body.get("inpaint"), dict) else None,
+               "repair": repair_spec,
+               "stitch": stitch_spec,
                "autofix": bool(body.get("autofix")),
                "refmods": [x for x in (body.get("refmods") or []) if isinstance(x, dict) and x.get("name")][:8],
                "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None,
@@ -4292,6 +4839,27 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE_LOCK.notify()
             n = len(QUEUE) + (1 if CURRENT["job"] else 0)
         log(f"收到修脸任务 {job['id'][:6]}：{Path(src['out']).name}" + (f"，排在第 {n} 个" if n > 1 else ""))
+        return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_repair(self):
+        """坏段局部夹心重绘：只重画成片中间的指定时间段并双向锚定拼回原长视频。"""
+        body = self.read_json()
+        jid = body.get("id")
+        with HIST_LOCK:
+            src = next((h for h in HISTORY if h.get("id") == jid), None)
+        if not src:
+            return self.send_json({"ok": False, "error": "找不到这条历史记录"}, 404)
+        try:
+            job = make_repair_job(src, body)
+        except RuntimeError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        with QUEUE_LOCK:
+            QUEUE.append(job)
+            QUEUE_LOCK.notify()
+            n = len(QUEUE) + (1 if CURRENT["job"] else 0)
+        rp = job["repair"]
+        seg_desc = f"共 {len(rp.get('segments') or [])} 段" if len(rp.get("segments") or []) > 1 else f"{rp['start']:.1f}–{rp['end']:.1f}s"
+        log(f"收到局部夹心重绘任务 {job['id'][:6]}：{Path(src['out']).name} ({seg_desc})" + (f"，排在第 {n} 个" if n > 1 else ""))
         return self.send_json({"ok": True, "id": job["id"]})
 
     def post_api_upscale(self):

@@ -9,6 +9,7 @@ const fileUrl = (p, dl) => p ? '/file?path=' + encodeURIComponent(p) + (dl ? '&d
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const mmss = s => { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const secs = s => (s || 0) < 60 ? (+(s || 0)).toFixed(1) + ' 秒' : mmss(s);
+const fmtTook = s => { s = Math.max(0, Math.round(+s || 0)); if (s < 60) return `${s}s`; if (s < 3600) { const m = Math.floor(s / 60), r = s % 60; return r ? `${m}m${r}s` : `${m}m`; } const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return m ? `${h}h${m}m` : `${h}h`; };
 const deep = o => JSON.parse(JSON.stringify(o));
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -288,10 +289,10 @@ async function askWinSplit(jobs, name) {
 }
 // 选的是整秒；H3 只能生成 17k+5 帧，实际按向上取整的帧数生成，出片后再裁回选的秒数
 const durLabel = sec => `${sec} 秒<small title="H3 只能生成 17k+5 帧：按 ${framesFor(sec)} 帧（${(framesFor(sec) / FPS).toFixed(2)} 秒）生成，出片后裁到 ${sec} 秒">生成 ${framesFor(sec)} 帧 · 裁到 ${sec} 秒</small>`;                                   // 超过 15 秒（362 帧）自动打开长视频分窗口
-const framesFor = sec => VALID.find(v => v >= sec * FPS - 0.5) || MAXF;
+const framesFor = sec => { const need = Math.max(22, Math.ceil((+sec || 0) * FPS - 0.5)); return 5 + Math.max(1, Math.ceil((need - 5) / 17)) * 17; };
 const trimFrames = v => { const { s, e } = trimOf(v); return framesFor(e - s); };
-const cutLen = v => { const { s, e } = trimOf(v); return Math.min(e - s, MAXF / FPS); };
-const lenLabel = len => `<b>${Math.min(len, MAXF / FPS).toFixed(1)} 秒</b> · ${Math.round(Math.min(len, MAXF / FPS) * FPS)} 帧`;
+const cutLen = v => { const { s, e } = trimOf(v); return Math.max(0.2, e - s); };
+const lenLabel = (len, fr) => `<b>${(+len || 0).toFixed(1)} 秒</b> · ${fr || framesFor(len)} 帧`;
 const K6 = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';   // tela 默认预设里给 pika flex 配的 6 步
 const PIKA_FILE = 'pika_h3_flex_ref2va_v1_bf16.safetensors';
 const KREMAKE = '1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0';
@@ -410,6 +411,50 @@ const TABS = {
     ],
     need: () => '',
   },
+  repair: {
+    name: '视频局部重绘', short: '局部重绘', label: '视频局部重绘', icon: 'scissors',
+    slots: [
+      { key: 'pics', label: '参考图（人物/场景）', kind: 'image', multi: true, optional: true, tip: '可选，按顺序对应 <Picture 1>、<Picture 2>…；重绘坏段时锁定人物长相、服装或场景风格' },
+      { key: 'video', label: '待修补视频', kind: 'video', tip: '必选：导入任意需要局部修补的视频，在中间时间轴框选坏段，自动加前后缓冲重绘并拼回原片' },
+      { key: 'refvid', label: '动作参考视频', kind: 'video', single: true, optional: true, tip: '可选：对应 <Video 1>，可放原动作参考视频或人物模糊/骨架预处理视频，会自动截取与缓冲段对齐的片段' },
+    ],
+    ckpt: /ref2va_pruned_int8/i, rec: /ref2va/i,
+    presets: [
+      { id: 'turbo8', name: '加速 LoRA', desc: '加一个加速 LoRA 少步数出片。默认 ref2v turbo 8 步；打开右上角的 pika 开关，就换成 pika flex LoRA 和它的 6 步 sigma。CFG 1.5：人物替换更稳。', sampler: 'euler', cfg: 1.5, knots: K8, loras: [TURBO_REF], pika: true },
+      { id: 'default', name: 'tela 默认', desc: '不加预设 LoRA，步数和采样器由 tela 决定，CFG 1.5。', cfg: 1.5 },
+      { id: 'std25', name: '标准 25 步', desc: 'Euler 25 步，不加速，CFG 1.5。质量稳，速度慢。', sampler: 'euler', cfg: 1.5, knots: K25 },
+    ],
+    ratioAuto: '0.92mp', ratioAutoName: '跟随', window: true,
+    ph: '描述坏段要修补成什么样。例：保持与前后画面一致的场景与光影，将人物替换为 <Picture 1>，五官清晰自然，动作连贯，真实画质。',
+    templates: [
+      ['坏段人物修补', '保持与前后画面一致的场景、光影和镜头运动，将人物替换为 <Picture 1>，五官清晰自然，动作连贯，真实画质。'],
+      ['结合动作参考修补', '把 <Video 1> 里的人换成 <Picture 1> 里的人，保留原视频的动作、表情、镜头运动和光线，真实画质，皮肤有自然纹理。'],
+      ['仅修补崩坏画面', '画面自然清晰，人物五官、手部和服装细节稳定，与前后画面光线、色调和运镜保持完全连贯，真实画质。'],
+    ],
+    need: s => s.assets.video.length ? '' : '先在中间拖入或上传一段待修补视频',
+  },
+  stitch: {
+    name: '视频拼接', short: '视频拼接', label: '视频拼接', icon: 'frames',
+    slots: [
+      { key: 'video_a', label: '前段视频（视频 1）', kind: 'video', single: true, tip: '必选：取尾部 1.5 秒与后段首部一起重绘过渡，前面部分原样保留' },
+      { key: 'video_b', label: '后段视频（视频 2）', kind: 'video', single: true, tip: '必选：取首部 1.5 秒与前段尾部一起重绘过渡，后面部分原样保留' },
+      { key: 'pics', label: '参考图（可选）', kind: 'image', multi: true, optional: true, tip: '可选，按顺序对应 <Picture 1>…；重绘过渡段时锁定人物或场景一致性' },
+    ],
+    ckpt: /ref2va_pruned_int8/i, rec: /ref2va/i,
+    presets: [
+      { id: 'turbo8', name: '加速 LoRA', desc: '加一个加速 LoRA 少步数出片。默认 ref2v turbo 8 步；打开右上角的 pika 开关，就换成 pika flex LoRA 和它的 6 步 sigma。CFG 1.5：人物和画面衔接更稳。', sampler: 'euler', cfg: 1.5, knots: K8, loras: [TURBO_REF], pika: true },
+      { id: 'default', name: 'tela 默认', desc: '不加预设 LoRA，步数和采样器由 tela 决定，CFG 1.5。', cfg: 1.5 },
+      { id: 'std25', name: '标准 25 步', desc: 'Euler 25 步，不加速，CFG 1.5。质量稳，速度慢。', sampler: 'euler', cfg: 1.5, knots: K25 },
+    ],
+    ratioAuto: '0.92mp', ratioAutoName: '跟随', window: true,
+    ph: '可选：描述两段视频如何自然衔接（留空则自动使用平滑自然过渡提示词）。例：平滑自然地衔接前后两段画面，保持人物动作、场景光影和镜头运动连贯。',
+    templates: [
+      ['平滑自然过渡（通用）', '平滑自然地衔接前后两段画面，保持人物外貌、服装、场景光线、色调与镜头运动连贯过渡，动作流畅自然，无跳切或崩坏，真实画质。'],
+      ['结合参考图锁定人物', '平滑自然地衔接前后两段画面，人物保持 <Picture 1> 的五官、发型和服装特征，动作与运镜连贯流畅，光线色调一致，真实画质。'],
+      ['平稳运镜转场', '镜头平稳过渡到后段画面构图，人物与场景光影自然衔接，细节清晰稳定，无闪烁或畸变，真实画质。'],
+    ],
+    need: s => !s.assets.video_a.length ? '先在左侧放入「前段视频（视频 1）」' : !s.assets.video_b.length ? '先在左侧放入「后段视频（视频 2）」' : '',
+  },
   img: {
     name: '生图', short: '生图', icon: 'image',
     slots: [
@@ -443,6 +488,8 @@ const DEF = tab => {
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
     shiftV: '', shiftA: '', refSize: '', dials: [], audioWin: { on: false, s: 0, e: '' },
+    repairPad: 1.5, repairDenoise: 1.0,
+    stitchSeam: 1.5, stitchPad: 1.0, stitchDenoise: 1.0,
     up: { mode: '', file: '', scale: 1.5, lmode: 'split', s1: '', s2: 1, split: '', denoise: 0.55, pixel: 'relayvsr', detail: '', chain: false, interval: '', cfix: 'lab', tile: 0 },
     cn: { on: false, file: '', strength: 1, start: 0, end: 1, src: 'edges' },
     ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
@@ -459,7 +506,7 @@ let STATUS = { tela: { state: 'stopped' }, gpu: {}, current: null, queue: [] };
 let HIST = [];
 let RESUMES = [];
 let sel = {};                         // 每页当前预览的历史 id
-let view = { ref: 'side', fl: 'result' };
+let view = { ref: 'side', repair: 'side', stitch: 'result', fl: 'result' };
 let filter = 'all';
 let UPLOADING = {};                   // `${tab}:${slot}` -> [{name,pct}]
 let lastCur = null;
@@ -485,6 +532,11 @@ function fillState(t, src) {
   if (src && src.sec == null && src.frames) s.sec = Math.round(src.frames / FPS);
   s.sec = clamp(Math.round(+s.sec || 3), 1, 60);
   s.frames = framesFor(s.sec);
+  s.repairPad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
+  s.repairDenoise = clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+  s.stitchSeam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
+  s.stitchPad = clamp(Number(s.stitchPad ?? 1.0) || 1.0, 0.3, 3.0);
+  s.stitchDenoise = clamp(Number(s.stitchDenoise ?? 1.0) || 1.0, 0.2, 1.0);
   const d = DEF(t); for (const k of ['up', 'cn', 'audioWin']) s[k] = Object.assign(d[k], s[k] || {});
   if (!Array.isArray(s.dials)) s.dials = [];
   return s;
@@ -623,13 +675,15 @@ function refmodGroups(t = tab) {
 }
 function guideAudioEntries(t = tab) {
   const s = ST[t];
-  if (!s || !TABS[t].audio || s.audio === 'none') return [];
+  if (!s) return [];
+  if (t !== 'repair' && (!TABS[t].audio || s.audio === 'none')) return [];
   if (t === 'ref' && presetOf(t).id === 'remake') return [];
   const rm = refmodEntries(t);
   let vi = rm.filter(x => x.kind === 'video').length;
   let ai = rm.filter(x => x.kind === 'audio').length;
   const out = [];
-  for (const key of ['video', 'vids']) {
+  const vidKeys = t === 'repair' ? ['refvid'] : ['video', 'vids'];
+  for (const key of vidKeys) {
     for (const x of (s.assets[key] || [])) {
       vi++;
       if (!x.meta || x.meta.audio !== false) {
@@ -648,6 +702,9 @@ function tokens(t = tab) {
   let ai = rm.filter(x => x.kind === 'audio').length + ga.length;
   for (const sl of TABS[t].slots) {
     out[sl.key] = s.assets[sl.key].map(x => sl.plain ? sl.plain : sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
+      : (t === 'repair' && sl.key === 'video') ? '待修补'
+      : (t === 'stitch' && sl.key === 'video_a') ? '视频 1'
+      : (t === 'stitch' && sl.key === 'video_b') ? '视频 2'
       : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : `Audio ${++ai}`);
   }
   return out;
@@ -732,8 +789,22 @@ function trimOf(v) {
   const tr = v.trim || { s: 0, e: Math.min(d, 15) };
   return { s: clamp(tr.s, 0, d), e: clamp(tr.e, 0, d), d };
 }
+function repairCalc(x, s = S()) {
+  const { s: st, e: en, d } = trimOf(x);
+  const pad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
+  const clipStart = Math.max(0, st - pad);
+  const leadF = Math.round((st - clipStart) * FPS);
+  const badF = Math.max(4, Math.round((en - st) * FPS));
+  const tailF0 = Math.round((Math.min(d, en + pad) - en) * FPS);
+  const rawF = leadF + badF + tailF0;
+  const totalF = 5 + Math.max(1, Math.ceil((Math.max(22, rawF) - 5) / 17)) * 17;
+  const clipEnd = Math.min(d, clipStart + totalF / FPS);
+  const tailF = Math.max(0, totalF - leadF - badF);
+  return { start: st, end: en, dur: d, pad, clipStart, clipEnd, leadF, badF, tailF, totalF };
+}
 function refFrames() {
   const v = guideOf();
+  if (tab === 'repair' && v) return repairCalc(v).totalF;
   if (tab === 'ref' && v) return trimFrames(v);
   return S().frames;
 }
@@ -778,7 +849,7 @@ function renderAssets() {
       body = !shown.length && !ups.length ? dropHtml(sl, true) : `<div class="alist" data-drop="${sl.key}">` + shown.map((x, i) => `
           <div class="acard vref" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入 &lt;${esc(tk[sl.key][i])}&gt;"><div class="ic pv">${x.poster ? `<img src="${fileUrl(x.poster)}" alt="">` : ic('video')}</div>
             <div class="t"><b>${esc(x.name)}</b><span><i class="atk">${esc(tk[sl.key][i])}</i>${x.meta && x.meta.duration ? secs(x.meta.duration) : '视频'}</span>
-              <div class="vopt"><select class="mini-sel" data-vmp="${i}" title="这段视频读进来的大小。只借场景和镜头时用小的就够，更快更省显存">${[['', '原大小'], ['0.5mp', '0.5 MP'], ['0.23mp', '0.23 MP']].map(([v, n]) => `<option value="${v}" ${(x.mp || '') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${s.winOn ? `<input class="mini-inp" data-vwin="${i}" value="${esc(x.win || '')}" placeholder="所有窗口" title="只在这几个窗口里用它，从 0 数起。写法：0、0-2、0,2。留空 = 所有窗口都用">` : ''}</div></div>
+              ${sl.key === 'refvid' ? '' : `<div class="vopt"><select class="mini-sel" data-vmp="${i}" title="这段视频读进来的大小。只借场景和镜头时用小的就够，更快更省显存">${[['', '原大小'], ['0.5mp', '0.5 MP'], ['0.23mp', '0.23 MP']].map(([v, n]) => `<option value="${v}" ${(x.mp || '') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${s.winOn ? `<input class="mini-inp" data-vwin="${i}" value="${esc(x.win || '')}" placeholder="所有窗口" title="只在这几个窗口里用它，从 0 数起。写法：0、0-2、0,2。留空 = 所有窗口都用">` : ''}</div>`}</div>
             <button class="mini-x" data-rm="${sl.key}:${i}">${ic('x', 's')}</button></div>`).join('')
         + ups.map(u => `<div class="acard up"><div class="ic">${ic('video')}</div><div class="t"><b>上传中 ${u.pct}%</b></div></div>`).join('')
         + (room > 0 ? `<button class="aadd" data-add="${sl.key}" title="再加一段参考视频">${ic('plus', 's')}再加一段 · 还能放 ${room} 段</button>` : '') + '</div>';
@@ -808,8 +879,8 @@ function renderAssets() {
         : `<div class="drop" data-relayopen="1" style="min-height:72px;flex-direction:row;gap:10px"><div class="big">${ic('frames')}</div><div><b>打开长片接力编辑器</b><br><small>单场景分段生成，自定每段秒数与重叠帧</small></div></div>`}
       <div class="tip">可选。点开浮窗选择时长、重叠帧数并输入提示词，点插入后上方实时显示并自动分段。</div></div>`;
   })() : '');
-  // 参考视频在中间上传：这里只负责把上传进度同步过去
-  if (tab === 'ref') { const u = (UPLOADING['ref:video'] || [])[0], el = $('#gUp'); if (u && !el) renderStage(); else if (u && el) el.textContent = u.pct + '%'; }
+  // 参考视频 / 待修补视频在中间上传：这里只负责把上传进度同步过去
+  if (tab === 'ref' || tab === 'repair') { const u = (UPLOADING[tab + ':video'] || [])[0], el = $('#gUp'); if (u && !el) renderStage(); else if (u && el) el.textContent = u.pct + '%'; }
   fitCast();
 }
 // 素材栏放不下时，一级一级把参考图缩小（一行 2 张 → 3 → 收起说明 → 4 → 5），还放不下才出滚动条
@@ -826,21 +897,33 @@ function fitCast() {
 let _fc; const fitCastSoon = () => { cancelAnimationFrame(_fc); _fc = requestAnimationFrame(fitCast); };
 addEventListener('resize', fitCastSoon);
 addEventListener('DOMContentLoaded', () => { try { new ResizeObserver(fitCastSoon).observe($('#assets')); } catch (e) { } });
-// 中间的参考视频：没有就是一个上传区，有了就是播放器 + 下面的截取时间轴
+// 中间的参考视频 / 待修补视频：没有就是一个上传区，有了就是播放器 + 下面的截取时间轴
 function guidePane(x, sl, note) {
-  const up = (UPLOADING['ref:video'] || [])[0];
-  if (!x) return `<div class="pane gpane"><div class="pane-label"><i></i>参考视频</div>
+  const isRep = tab === 'repair';
+  const up = (UPLOADING[tab + ':video'] || [])[0];
+  if (!x) return `<div class="pane gpane"><div class="pane-label"><i></i>${isRep ? '待修补视频' : '参考视频'}</div>
     ${up ? `<div class="drop gdrop"><div class="big">${ic('video')}</div><div><b>上传中 <span id="gUp">${up.pct}%</span></b></div></div>`
       : `<div class="drop gdrop" data-drop="${sl.key}" data-add="${sl.key}"><div class="big">${ic('video')}</div>
-        <div><b>拖入或点击上传参考视频</b><br><small>动作、镜头和声音都跟着它走，可以只截取其中一段 · <u data-lib="${sl.key}">从素材库选</u></small></div></div>`}</div>`;
-  const m = x.meta || {}, { s, e, d } = trimOf(x), len = e - s, fr = framesFor(len, d - s), warn = fr > singleMaxF() && !S().winOn;
-  return `<div class="pane gpane" data-drop="${sl.key}"><div class="pane-label"><i></i>参考视频 · ${s.toFixed(1)}–${e.toFixed(1)}s${note ? ` · <em>${note}</em>` : ''}</div>
+        <div><b>${isRep ? '拖入或点击上传待修补视频' : '拖入或点击上传参考视频'}</b><br><small>${isRep ? '导入任意视频（无需在历史记录中），框选坏段自动加前后缓冲重绘并拼回原片' : '动作、镜头和声音都跟着它走，可以只截取其中一段'} · <u data-lib="${sl.key}">从素材库选</u></small></div></div>`}</div>`;
+  const m = x.meta || {}, { s, e, d } = trimOf(x), len = e - s;
+  const rc = isRep ? repairCalc(x) : null;
+  const savedSegs = isRep && Array.isArray(x.repSegs) ? x.repSegs : [];
+  const segFrameCalc = (st, en) => {
+    const pad = rc.pad, cs = Math.max(0, st - pad), ce = Math.min(d, en + pad);
+    const lf = Math.round((st - cs) * FPS), bf = Math.max(4, Math.round((en - st) * FPS)), tf = Math.round((ce - en) * FPS);
+    return 5 + Math.max(1, Math.ceil((Math.max(22, lf + bf + tf) - 5) / 17)) * 17;
+  };
+  const totSegFrames = isRep && savedSegs.length ? savedSegs.reduce((a, g) => a + segFrameCalc(g.s, g.e), 0) : 0;
+  const fr = isRep ? rc.totalF : framesFor(len, d - s), warn = fr > singleMaxF() && !S().winOn;
+  return `<div class="pane gpane" data-drop="${sl.key}"><div class="pane-label"><i></i>${isRep ? (savedSegs.length ? `待修补视频 · 已选 ${savedSegs.length} 个坏段` : `待修补视频 · 坏段 ${s.toFixed(1)}–${e.toFixed(1)}s`) : `参考视频 · ${s.toFixed(1)}–${e.toFixed(1)}s`}${note ? ` · <em>${note}</em>` : ''}</div>
     <div class="gbox">${playerHtml(fileUrl(x.path), `data-guide ${x.poster ? `poster="${fileUrl(x.poster)}"` : ''} muted`)}</div>
     <div class="gtrim trim">
       <div class="trim-top"><span class="gname" title="${esc(x.name)}">${ic('scissors', 's')}<b>${esc(x.name)}</b><i>${secs(d)}${m.width ? ` · ${m.width}×${m.height}` : ''}${m.fps ? ` · ${Math.round(m.fps)} fps` : ''}</i></span>
-        <span class="num">${lenLabel(len, fr)}</span></div>
+        <span class="num">${isRep ? (savedSegs.length ? `共 ${savedSegs.length} 段 · 约 ${totSegFrames} 帧` : `坏段 ${secs(len)} · 含缓冲 ${fr} 帧`) : lenLabel(len, fr)}</span></div>
       <div class="track" id="track" data-d="${d}">
         ${x.strip ? `<div class="strip"><img src="${fileUrl(x.strip)}" style="width:100%;object-fit:fill"></div>` : ''}
+        ${isRep && d > 0 ? savedSegs.map(g => `<div class="sel-saved" style="left:${g.s / d * 100}%;width:${(g.e - g.s) / d * 100}%"></div>`).join('') : ''}
+        ${isRep && d > 0 ? `<div class="sel" style="left:${rc.clipStart / d * 100}%;width:${(rc.clipEnd - rc.clipStart) / d * 100}%;opacity:.28;pointer-events:none"></div>` : ''}
         <div class="sel" style="left:${s / d * 100}%;width:${len / d * 100}%"></div>
         <div class="hd" data-h="s" style="left:${s / d * 100}%"></div><div class="hd" data-h="e" style="left:${e / d * 100}%"></div>
         <div class="ph" id="ph" style="left:${s / d * 100}%"></div>
@@ -848,14 +931,17 @@ function guidePane(x, sl, note) {
       </div>
       ${shotsRow(x, s, e, d)}
       <div class="trim-nums num">
-        <label>开始<input type="number" step="0.1" min="0" data-tn="s" value="${s.toFixed(1)}"></label>
-        <label>结束<input type="number" step="0.1" min="0" data-tn="e" value="${e.toFixed(1)}"></label>
+        <label>${isRep ? '坏段开始' : '开始'}<input type="number" step="0.1" min="0" data-tn="s" value="${s.toFixed(1)}"></label>
+        <label>${isRep ? '坏段结束' : '结束'}<input type="number" step="0.1" min="0" data-tn="e" value="${e.toFixed(1)}"></label>
+        ${isRep ? `<button class="xbtn on" data-rep-add="1" title="把当前框选的坏段加入待修补列表，可连续添加多个坏段一次合并修补">+ 加入坏段</button>` : ''}
         <button class="sq" data-tn-all="1" title="用整段">${ic('max', 's')}</button>
         <span class="grow"></span>
         <button class="xbtn ${x.cuts ? 'on' : ''}" data-cuts="1" title="找出这段视频里的硬切（换镜头）的位置，按镜头截取" ${CUTTING ? 'disabled' : ''}>${CUTTING ? '找切镜中…' : x.cuts ? `切镜 ${x.cuts.length}` : '找切镜'}</button>
-        <button class="xbtn" data-add="${sl.key}" title="换一段参考视频">更换</button><button class="xbtn" data-rm="${sl.key}:0" title="移除参考视频">移除</button>
+        <button class="xbtn" data-add="${sl.key}" title="换一段视频">更换</button><button class="xbtn" data-rm="${sl.key}:0" title="移除视频">移除</button>
       </div>
-      ${warn ? `<div class="trim-note warn">${ic('alert', 's')}<span>${len > MAXF / FPS + 0.05 ? `一次最长 ${MAXF / FPS} 秒，只会生成选区的前 ${MAXF / FPS} 秒。` : ''}${winWarnText()}</span></div>` : ''}
+      ${isRep && savedSegs.length ? `<div class="rp-segs">${savedSegs.map((g, i) => `<span class="rp-seg" data-rep-jump="${i}" title="点击跳转到这一段"><b>段 ${i + 1}</b>${g.s.toFixed(1)}–${g.e.toFixed(1)}s<i>(${(g.e - g.s).toFixed(1)}s)</i><button type="button" class="rp-seg-del" data-rep-del="${i}" title="移除">×</button></span>`).join('')}${savedSegs.length > 1 ? `<button type="button" class="xbtn" data-rep-clr="1" style="height:26px;font-size:11.5px">清空</button>` : ''}</div>` : ''}
+      ${isRep ? `<div class="trim-note"><span>${savedSegs.length ? `已选 <b>${savedSegs.length} 个坏段</b>（每段自动加前后 ${rc.pad.toFixed(1)}s 缓冲，合计约 ${totSegFrames} 帧），点击一次生成将依次修补并合并导出 1 份 ${secs(d)} 完整视频。` : `夹心重绘：自动加前后 ${rc.pad.toFixed(1)}s 缓冲 → 实际重绘 <b>${rc.clipStart.toFixed(1)}–${rc.clipEnd.toFixed(1)}s</b>（${rc.totalF} 帧）；可点「+ 加入坏段」一次选多段合并修补。`}</span></div>` : ''}
+      ${warn ? `<div class="trim-note warn">${ic('alert', 's')}<span>${winWarnText()}</span></div>` : (!isRep && S().winOn && len > 60.5 ? `<div class="trim-note"><span>已开启长视频分窗口：将拆分为 ${winList(fr, +S().winFrames || 141, +S().winOverlap || WIN_OV).length} 个窗口连续生成。</span></div>` : '')}
     </div></div>`;
 }
 // 硬切检测：找到的切点把视频分成一个个镜头，点一个镜头就把截取范围设成它
@@ -933,10 +1019,36 @@ function bindTrim() {
   };
   const tOf = ev => { const r = tr.getBoundingClientRect(); return clamp((ev.clientX - r.left) / r.width, 0, 1) * d; };
   tr.addEventListener('pointerdown', ev => {
-    const h = ev.target.closest('.hd'), { s, e } = trimOf(v), t0 = tOf(ev);
-    let mode = h ? h.dataset.h : (t0 > s && t0 < e && ev.target.closest('.sel') ? 'move' : 'seek');
-    if (mode === 'seek') { seekGuide(t0); return; }
+    const isPh = !!ev.target.closest('.ph');
+    const h = !isPh && ev.target.closest('.hd'), { s, e } = trimOf(v), t0 = tOf(ev);
+    let mode = isPh ? 'seek' : h ? h.dataset.h : (t0 > s && t0 < e && ev.target.closest('.sel') ? 'move' : 'seek');
     tr.setPointerCapture(ev.pointerId);
+    if (mode === 'seek') {
+      const vid = $('#stage video[data-guide]'), ph = $('#ph', tr);
+      const wasPlaying = !!(vid && !vid.paused);
+      tr.dataset.scrubbing = '1';
+      if (vid) vid.pause();
+      const applySeek = t => {
+        if (ph && d > 0) ph.style.left = (clamp(t / d, 0, 1) * 100) + '%';
+        if (vid) { try { vid.currentTime = t; } catch (_) {} }
+      };
+      applySeek(t0);
+      const mv = e2 => applySeek(tOf(e2));
+      const up = () => {
+        tr.dataset.scrubbing = '';
+        tr.removeEventListener('pointermove', mv);
+        tr.removeEventListener('pointerup', up);
+        tr.removeEventListener('pointercancel', up);
+        if (vid && wasPlaying) {
+          const { s: cs, e: ce } = trimOf(v);
+          if (vid.currentTime >= cs - 0.05 && vid.currentTime <= ce) vid.play().catch(() => {});
+        }
+      };
+      tr.addEventListener('pointermove', mv);
+      tr.addEventListener('pointerup', up);
+      tr.addEventListener('pointercancel', up);
+      return;
+    }
     const mv = e2 => {
       const t = tOf(e2);
       if (mode === 's') setTrim(Math.min(t, e - 0.5), e, 's');
@@ -954,6 +1066,28 @@ function bindTrim() {
   const all = $('[data-tn-all]'); if (all) all.onclick = () => { setTrim(0, d); renderAssets(); renderInspector(); renderStage(); };
   const cb = $('[data-cuts]'); if (cb) cb.onclick = () => findCuts(v);
   $$('[data-shot]').forEach(b => b.onclick = () => { const [a, z] = b.dataset.shot.split(',').map(Number); setTrim(a, z); renderAssets(); renderInspector(); renderStage(); });
+  const rAdd = $('[data-rep-add]');
+  if (rAdd) rAdd.onclick = () => {
+    const { s, e } = trimOf(v);
+    if (e - s < 0.2) return toast('坏段时长太短，请至少选择 0.2 秒以上', 'err');
+    v.repSegs = Array.isArray(v.repSegs) ? v.repSegs : [];
+    v.repSegs.push({ s: +s.toFixed(1), e: +e.toFixed(1) });
+    v.repSegs.sort((a, b) => a.s - b.s);
+    save(); renderStage(); renderComposerBar();
+  };
+  $$('[data-rep-jump]').forEach(sp => sp.onclick = ev => {
+    if (ev.target.closest('[data-rep-del]')) return;
+    const g = (v.repSegs || [])[+sp.dataset.repJump]; if (!g) return;
+    setTrim(g.s, g.e); seekGuide(g.s); renderStage();
+  });
+  $$('[data-rep-del]').forEach(bt => bt.onclick = ev => {
+    ev.stopPropagation();
+    if (!Array.isArray(v.repSegs)) return;
+    v.repSegs.splice(+bt.dataset.repDel, 1);
+    save(); renderStage(); renderComposerBar();
+  });
+  const rClr = $('[data-rep-clr]');
+  if (rClr) rClr.onclick = () => { v.repSegs = []; save(); renderStage(); renderComposerBar(); };
 }
 function seekGuide(t) {
   const vid = $('#stage video[data-guide]'); if (vid) { vid.currentTime = t; vid.play().catch(() => { }); }
@@ -1130,7 +1264,7 @@ function paintPrompt() {
     .replace(/&lt;\/?d&gt;/g, m => `<mark class="d">${m}</mark>`) + '\n';
   hl.scrollTop = ta.scrollTop;
 }
-const canFill = (s = S()) => tab === 'ref' && (s.assets.pics.length > 0 || refmodEntries().some(x => x.kind === 'image'));
+const canFill = (s = S()) => (tab === 'ref' || tab === 'repair') && (s.assets.pics.length > 0 || refmodEntries().some(x => x.kind === 'image'));
 const oneLiner = (s = S()) => tab === 'ref' && !s.autoFill && (s.assets.pics.length || refmodEntries().some(x => x.kind === 'image')) && s.assets.video.length && s.prompt.trim() && !/subject_definitions|detailed_description/.test(s.prompt);
 function renderComposerBar() {
   const t = TABS[tab], s = S();
@@ -1138,12 +1272,16 @@ function renderComposerBar() {
   const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video|Audio)/.test(x));
   const n = t.image ? s.count : 1;
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
-  const g = tab === 'ref' && guideOf();
+  const g = (tab === 'ref' || tab === 'repair') && guideOf();
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
-  const rlP = !t.image && !(tab === 'ref' && MDM) ? parseRelayPrompt(s.prompt || '') : null;
+  const rlP = !t.image && tab !== 'repair' && tab !== 'stitch' && !(tab === 'ref' && MDM) ? parseRelayPrompt(s.prompt || '') : null;
   const durS = mdP ? mdP.len : (rlP && rlP.segs.length ? rlP.netFrames / FPS : (g ? cutLen(g) : s.sec));
   const ratio = s.ratio === 'match' && s.ratioRef ? '同素材比例' : s.ratio === 'auto' ? '跟随素材' : s.ratio === 'custom' ? customWH(s).join('×') : s.ratio;
-  const pic = s.ratio === 'custom' ? `<b>${ratio}</b>${t.image ? (s.count > 1 ? `<i></i>${s.count} 张` : '') : (g && !mdP ? '' : `<i></i>${secs(durS)}`)}` : t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
+  const pic = tab === 'repair'
+    ? `<b>±${(+(s.repairPad ?? 1.5) || 1.5).toFixed(1)}s 缓冲</b><i></i>重绘 ${(+(s.repairDenoise ?? 1.0) || 1.0).toFixed(2)}`
+    : tab === 'stitch'
+    ? `<b>过渡 ${((+(s.stitchSeam ?? 1.5) || 1.5) * 2).toFixed(1)}s</b><i></i>±${(+(s.stitchPad ?? 1.0) || 1.0).toFixed(1)}s 锁帧`
+    : s.ratio === 'custom' ? `<b>${ratio}</b>${t.image ? (s.count > 1 ? `<i></i>${s.count} 张` : '') : (g && !mdP ? '' : `<i></i>${secs(durS)}`)}` : t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
   const rlOn = !!(rlP && rlP.segs.length);
   const extra = (t.window && s.winOn && !rlOn) || s.sampler || s.steps !== '' || s.cfg !== '';
@@ -1160,11 +1298,11 @@ function renderComposerBar() {
   const gaBtns = guideAudioEntries().map(g => `<button class="tok" data-ins="&lt;${g.label}&gt;" title="来自 &lt;${g.videoLabel}&gt; 的原声：在光标处插入 &lt;${g.label}&gt;">${ic('music', 's')}${g.label}<small>· 原声</small></button>`).join('');
   $('#compBar').innerHTML = `<div class="tools">` + rmBtns + assetBtns + gaBtns +
     (t.dialogue ? `<button class="tok plain" data-dlg="1">${ic('mic', 's')}台词</button>` : '') +
-    (!t.image && !(tab === 'ref' && MDM) ? `<button class="tok plain ${rlP && rlP.segs.length ? 'rl-on' : ''}" data-relayopen="1" title="打开「长片接力」编辑器：选择每段时长、重叠帧数并插入到提示词，自动分段接力生成">${ic('frames', 's')}长片接力${rlP && rlP.segs.length ? ` (${rlP.segs.length})` : ''}</button>` : '') +
+    (!t.image && tab !== 'repair' && tab !== 'stitch' && !(tab === 'ref' && MDM) ? `<button class="tok plain ${rlP && rlP.segs.length ? 'rl-on' : ''}" data-relayopen="1" title="打开「长片接力」编辑器：选择每段时长、重叠帧数并插入到提示词，自动分段接力生成">${ic('frames', 's')}长片接力${rlP && rlP.segs.length ? ` (${rlP.segs.length})` : ''}</button>` : '') +
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
     `<button class="tok plain" data-load="1" title="选一个以前生成的视频或图片（也可以直接拖到提示词框里），把当时的提示词、素材和全部参数读回来">${ic('folder', 's')}读取参数</button>` +
-    (tab === 'ref' ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
+    (tab === 'ref' || tab === 'repair' ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
       (s.autoFill ? `<button class="tok plain" data-fillv="1" title="看看这句话补齐后实际发给 tela 的提示词">预览</button>` : '') : '') +
     `<span class="grow"></span>${oneLiner() ? `<button class="tok plain warn" data-tpl="1" title="tela 文档：Ref2VA 用一句话提示词时，经常原样照抄参考视频，少步数 LoRA 下更明显；它要的是六段式">${ic('alert', 's')}一句话提示词可能换不掉人，换不掉就用六段式</button>` : ''}<span class="cnt num">${s.prompt.length} 字</span></div>` +
     `<div class="deck">` +
@@ -1503,36 +1641,60 @@ function renderInspector() {
       <div class="hint">${isRefmodPresent() ? 'RefMod 是提前编码好的角色 / 场景 / 视频 / 音频参考（models/refmods）。挂上后在提示词里直接用 <b>@</b> 或 <b>&lt;Picture n&gt; / &lt;Video n&gt; / &lt;Audio n&gt;</b> 锁定，编号排在普通素材前面。' : 'RefMod 是提前编码好的角色 / 物件参考，放在 models/refmods。挂上后提示词里直接描述这个角色就行。'}</div></div>` : ''}${dialBlock()}</div>`;
   // —— 画面
   h += `<div class="sec" data-s="pic">`;
-  const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
-    : VRATIOS.map(([k, w, hh]) => [k, w, hh]);
-  const autoBtn = !T.image && T.ratioAuto ? `<button class="ratio auto ${s.ratio === 'auto' ? 'on' : ''}" data-ratio="auto">${ratioIcon(14, 14)}${T.ratioAutoName}</button>` : '';
-  const matchHtml = s.ratio === 'match' && s.ratioRef
-    ? `<div class="lora ratio-ref-card" style="margin-top:6px"><div class="lora-top"><b id="pickRatioSrc" title="${esc(s.ratioRef.name)} · 点击换一张">${esc(s.ratioRef.name)}</b><span class="fixed">${s.ratioRef.width}×${s.ratioRef.height}</span><button class="mini-x" id="clearRatioSrc" title="取消匹配比例">${ic('x', 's')}</button></div></div>`
-    : `<button class="addrow" id="pickRatioSrc" style="margin-top:6px">${ic('image', 's')}按图片 / 视频匹配比例…</button>`;
-  const custom = s.ratio === 'custom', nR = ratios.length + (autoBtn ? 1 : 0) + 1;
-  h += `<div class="f"><div class="lb">比例<span class="val num">${currentSize().label}</span></div>
-    <div class="ratios" style="grid-template-columns:repeat(${nR > 6 ? Math.ceil(nR / 2) : nR},1fr)">${autoBtn}${ratios.map(([k, w, hh]) => `<button class="ratio ${s.ratio === k ? 'on' : ''}" data-ratio="${k}">${ratioIcon(w, hh)}${k}</button>`).join('')}<button class="ratio cust ${custom ? 'on' : ''}" data-ratio="custom" title="自己填宽和高">${ratioIcon(17, 12)}自定义</button></div>${matchHtml}`;
-  if (custom) {
-    const [cw, ch] = customWH(s), mp = cw * ch / 1e6;
-    h += `<div class="wh"><label><span>宽</span><input class="inp num" type="number" min="256" max="4096" step="32" id="cwI" value="${cw}"></label>
-      <button class="wh-swap" id="cSwap" title="宽高对调（横竖切换）">⇄</button>
-      <label><span>高</span><input class="inp num" type="number" min="256" max="4096" step="32" id="chI" value="${ch}"></label></div>
-      <div class="hint">宽高会对齐到 32 的倍数。现在约 ${mp.toFixed(2)} MP${!T.image && mp > 1.3 ? '，比 736p 的 16:9（0.97 MP）大不少，更吃显存，时间也更长' : ''}${T.image && mp > 8.5 ? '，很吃显存和时间' : ''}。</div>`;
-  }
-  h += `</div>`;
-  if (!T.image && !custom) h += `<div class="f"><div class="lb">分辨率<span class="val">短边 ${sideOf()}</span></div><div class="seg sides">${SIDES.map(v => `<button data-side="${v}" class="${sideOf() === v ? 'on' : ''}">${v}</button>`).join('')}</div>
-      ${sideOf() > 736 ? `<div class="hint">短边超过 736 更吃显存，时间也明显变长。</div>` : ''}</div>`;
-  if (T.image) {
-    h += `${custom ? '' : `<div class="f"><div class="lb">分辨率</div><div class="seg">${ITIERS.map(([v, n]) => `<button data-tier="${v}" class="${s.tier === v ? 'on' : ''}">${n}</button>`).join('')}</div>
-      ${s.tier >= 8 ? `<div class="hint">8MP 以上很吃显存和时间，tela 文档说 16MP 峰值约 13GB（INT4 主模型）。</div>` : ''}</div>`}
-      <div class="f"><div class="lb">张数</div><div class="stepper"><button data-cnt="-1">−</button><span class="num">${s.count}</span><button data-cnt="1">+</button></div>
-      ${s.count > 1 ? `<div class="hint">会拆成 ${s.count} 个任务排队，种子${s.seedLock ? '依次 +1' : '各自随机'}。</div>` : ''}</div>`;
-  } else if (tab === 'ref' && guideOf()) {
-    /* 时长跟参考视频里选中的片段走，在时间轴上看 */
+  if (tab === 'repair') {
+    const rPad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
+    const rDen = clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+    h += `<div class="f"><div class="lb">前后缓冲（夹心锁帧）<span class="val num" id="repPadV">${rPad.toFixed(1)} 秒</span></div>
+      <input type="range" min="0.3" max="4.0" step="0.1" value="${rPad}" id="repPad">
+      <div class="hint">自动在所选坏段前后各加 ${rPad.toFixed(1)} 秒原片锁死（默认 1.5 秒），用于精准衔接前后动作、场景和光影。</div></div>
+      <div class="f"><div class="lb">重绘强度（Denoise）<span class="val num" id="repDenV">${rDen.toFixed(2)}</span></div>
+      <input type="range" min="0.2" max="1.0" step="0.05" value="${rDen}" id="repDen">
+      <div class="hint">1.00 为坏段完全重画（推荐，适合人物/背景崩坏）；调低（如 0.6–0.8）会更多保留原坏段构图。输出尺寸自动匹配待修补视频，完成后自动拼回原完整视频并保留原声。</div></div>`;
+  } else if (tab === 'stitch') {
+    const sSeam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
+    const sPad = clamp(Number(s.stitchPad ?? 1.0) || 1.0, 0.3, 3.0);
+    const sDen = clamp(Number(s.stitchDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+    h += `<div class="f"><div class="lb">单侧过渡重绘时长<span class="val num" id="stSeamV">${sSeam.toFixed(1)} 秒（共 ${(sSeam * 2).toFixed(1)} 秒）</span></div>
+      <input type="range" min="0.3" max="4.0" step="0.1" value="${sSeam}" id="stSeam">
+      <div class="hint">取前段视频尾部 ${sSeam.toFixed(1)} 秒 + 后段视频首部 ${sSeam.toFixed(1)} 秒，合计 ${(sSeam * 2).toFixed(1)} 秒接缝区间进行重新生成（默认各 1.5 秒 = 共 3.0 秒）。</div></div>
+      <div class="f"><div class="lb">前后锁帧缓冲<span class="val num" id="stPadV">${sPad.toFixed(1)} 秒</span></div>
+      <input type="range" min="0.3" max="3.0" step="0.1" value="${sPad}" id="stPad">
+      <div class="hint">在 ${(sSeam * 2).toFixed(1)} 秒过渡重绘段的前后各锁死 ${sPad.toFixed(1)} 秒原画面作为锚点，让新生成的过渡自然融入前片和后片，消除硬切跳变。</div></div>
+      <div class="f"><div class="lb">重绘强度（Denoise）<span class="val num" id="stDenV">${sDen.toFixed(2)}</span></div>
+      <input type="range" min="0.2" max="1.0" step="0.05" value="${sDen}" id="stDen">
+      <div class="hint">1.00 为接缝区间完全重新生成过渡（推荐）；调低会更多保留原硬切构图。输出尺寸统一对齐前段视频，完成后自动拼回完整长视频并保留原声。</div></div>`;
   } else {
-    h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${durLabel(s.sec)}</span></div>
-      <input type="range" min="1" max="60" step="1" value="${s.sec}" id="durR"><div class="ticks num at">${[5, 10, 15, 20, 30, 45, 60].map(t => `<span style="left:${(t - 1) / 59 * 100}%">${t}s</span>`).join('')}</div>
-      ${s.frames > singleMaxF() ? (!T.window ? `<div class="hint warn">超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），可能会失败。</div>` : s.winOn ? `<div class="hint">已打开「长视频分窗口」，分段生成。</div>` : `<div class="hint warn">${winWarnText()}。</div>`) : ''}</div>`;
+    const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
+      : VRATIOS.map(([k, w, hh]) => [k, w, hh]);
+    const autoBtn = !T.image && T.ratioAuto ? `<button class="ratio auto ${s.ratio === 'auto' ? 'on' : ''}" data-ratio="auto">${ratioIcon(14, 14)}${T.ratioAutoName}</button>` : '';
+    const matchHtml = s.ratio === 'match' && s.ratioRef
+      ? `<div class="lora ratio-ref-card" style="margin-top:6px"><div class="lora-top"><b id="pickRatioSrc" title="${esc(s.ratioRef.name)} · 点击换一张">${esc(s.ratioRef.name)}</b><span class="fixed">${s.ratioRef.width}×${s.ratioRef.height}</span><button class="mini-x" id="clearRatioSrc" title="取消匹配比例">${ic('x', 's')}</button></div></div>`
+      : `<button class="addrow" id="pickRatioSrc" style="margin-top:6px">${ic('image', 's')}按图片 / 视频匹配比例…</button>`;
+    const custom = s.ratio === 'custom', nR = ratios.length + (autoBtn ? 1 : 0) + 1;
+    h += `<div class="f"><div class="lb">比例<span class="val num">${currentSize().label}</span></div>
+      <div class="ratios" style="grid-template-columns:repeat(${nR > 6 ? Math.ceil(nR / 2) : nR},1fr)">${autoBtn}${ratios.map(([k, w, hh]) => `<button class="ratio ${s.ratio === k ? 'on' : ''}" data-ratio="${k}">${ratioIcon(w, hh)}${k}</button>`).join('')}<button class="ratio cust ${custom ? 'on' : ''}" data-ratio="custom" title="自己填宽和高">${ratioIcon(17, 12)}自定义</button></div>${matchHtml}`;
+    if (custom) {
+      const [cw, ch] = customWH(s), mp = cw * ch / 1e6;
+      h += `<div class="wh"><label><span>宽</span><input class="inp num" type="number" min="256" max="4096" step="32" id="cwI" value="${cw}"></label>
+        <button class="wh-swap" id="cSwap" title="宽高对调（横竖切换）">⇄</button>
+        <label><span>高</span><input class="inp num" type="number" min="256" max="4096" step="32" id="chI" value="${ch}"></label></div>
+        <div class="hint">宽高会对齐到 32 的倍数。现在约 ${mp.toFixed(2)} MP${!T.image && mp > 1.3 ? '，比 736p 的 16:9（0.97 MP）大不少，更吃显存，时间也更长' : ''}${T.image && mp > 8.5 ? '，很吃显存和时间' : ''}。</div>`;
+    }
+    h += `</div>`;
+    if (!T.image && !custom) h += `<div class="f"><div class="lb">分辨率<span class="val">短边 ${sideOf()}</span></div><div class="seg sides">${SIDES.map(v => `<button data-side="${v}" class="${sideOf() === v ? 'on' : ''}">${v}</button>`).join('')}</div>
+        ${sideOf() > 736 ? `<div class="hint">短边超过 736 更吃显存，时间也明显变长。</div>` : ''}</div>`;
+    if (T.image) {
+      h += `${custom ? '' : `<div class="f"><div class="lb">分辨率</div><div class="seg">${ITIERS.map(([v, n]) => `<button data-tier="${v}" class="${s.tier === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+        ${s.tier >= 8 ? `<div class="hint">8MP 以上很吃显存和时间，tela 文档说 16MP 峰值约 13GB（INT4 主模型）。</div>` : ''}</div>`}
+        <div class="f"><div class="lb">张数</div><div class="stepper"><button data-cnt="-1">−</button><span class="num">${s.count}</span><button data-cnt="1">+</button></div>
+        ${s.count > 1 ? `<div class="hint">会拆成 ${s.count} 个任务排队，种子${s.seedLock ? '依次 +1' : '各自随机'}。</div>` : ''}</div>`;
+    } else if (tab === 'ref' && guideOf()) {
+      /* 时长跟参考视频里选中的片段走，在时间轴上看 */
+    } else {
+      h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${durLabel(s.sec)}</span></div>
+        <input type="range" min="1" max="60" step="1" value="${s.sec}" id="durR"><div class="ticks num at">${[5, 10, 15, 20, 30, 45, 60].map(t => `<span style="left:${(t - 1) / 59 * 100}%">${t}s</span>`).join('')}</div>
+        ${s.frames > singleMaxF() ? (!T.window ? `<div class="hint warn">超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），可能会失败。</div>` : s.winOn ? `<div class="hint">已打开「长视频分窗口」，分段生成。</div>` : `<div class="hint warn">${winWarnText()}。</div>`) : ''}</div>`;
+    }
   }
   if (cap('refsz') && T.slots.some(x => x.key === 'pics')) h += `<div class="f"><div class="lb">参考图读入大小<span class="val">${s.refSize === 'max' ? '最大' : '匹配成片'}</span></div>
     <div class="seg">${[['', '匹配成片'], ['max', '最大（短边 2048）']].map(([v, n]) => `<button data-refsz="${v}" class="${(s.refSize || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
@@ -1559,7 +1721,7 @@ function renderInspector() {
   h += cnSec();
   h += upSec();
   // —— 长视频
-  const rlWinLock = !T.image && !(tab === 'ref' && MDM) && parseRelayPrompt(s.prompt || '').segs.length > 0;
+  const rlWinLock = !T.image && tab !== 'repair' && !(tab === 'ref' && MDM) && parseRelayPrompt(s.prompt || '').segs.length > 0;
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn && !rlWinLock ? 'on' : ''}" id="winT" ${rlWinLock ? 'disabled' : ''}></button></div>
     ${rlWinLock ? `<div class="hint" style="margin:-6px 0 12px">已开启「长片接力」，当前按接力段逐段生成，已自动停用长视频分窗口（保留各自 CFG 与反向提示词，避免和接力重叠遮罩叠加）。清除接力后恢复。</div>`
       : `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${s.winOverlap} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f && +s.winOverlap === WIN_OV ? 'on' : ''}" ${big ? 'disabled title="当前显存一次出不了这么长，用不了这一档"' : `title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒"`}>${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
@@ -1656,11 +1818,17 @@ function bindInspector() {
   });
   // 时长滑块松手后刷新提示：超过显存一次能生成的长度、又没开分窗口时提醒一下（拖动中不重画，免得滑块被打断）
   box.addEventListener('change', e => { if (e.target.id !== 'durR') return; renderInspector(); renderComposerBar(); tipWin(); });
+  box.addEventListener('change', e => { if (['repPad', 'repDen', 'stSeam', 'stPad', 'stDen'].includes(e.target.id)) { renderStage(); renderComposerBar(); renderInspector(); } });
   box.addEventListener('change', e => { if (e.target.dataset.pstr !== undefined) { renderInspector(); renderComposerBar(); } });   // 松手后出现/去掉「恢复默认」
   box.addEventListener('input', e => {
     const el = e.target, s = S();
     if (el.type === 'range') rangeFill(el);
     if (el.id === 'durR') { s.sec = +el.value; s.frames = framesFor(s.sec); $('#durVal').innerHTML = durLabel(s.sec); save(); }
+    if (el.id === 'repPad') { s.repairPad = +el.value; const pv = $('#repPadV'); if (pv) pv.textContent = (+el.value).toFixed(1) + ' 秒'; save(); }
+    if (el.id === 'repDen') { s.repairDenoise = +el.value; const dv = $('#repDenV'); if (dv) dv.textContent = (+el.value).toFixed(2); save(); }
+    if (el.id === 'stSeam') { s.stitchSeam = +el.value; const sv = $('#stSeamV'); if (sv) sv.textContent = `${(+el.value).toFixed(1)} 秒（共 ${((+el.value) * 2).toFixed(1)} 秒）`; save(); }
+    if (el.id === 'stPad') { s.stitchPad = +el.value; const pv = $('#stPadV'); if (pv) pv.textContent = (+el.value).toFixed(1) + ' 秒'; save(); }
+    if (el.id === 'stDen') { s.stitchDenoise = +el.value; const dv = $('#stDenV'); if (dv) dv.textContent = (+el.value).toFixed(2); save(); }
     if (el.dataset.pstr !== undefined) { (s.plstr = s.plstr || {})[presetOf().id + ':' + el.dataset.pstr] = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
     if (el.dataset.lstr !== undefined) { s.loras[+el.dataset.lstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
     if (el.dataset.rstr !== undefined) {
@@ -1830,16 +1998,17 @@ function renderStage() {
   let vmode = view[tab] || 'side';
   const cur = guideOf(), hg = h && h.form && h.form.assets && h.form.assets.video ? h.form.assets.video[0] : null;
   // 并排时左边是当前素材；滑块对比时用这条成片自己的来源
-  const guide = tab === 'ref' && res && vmode === 'wipe' ? (hg || cur) : cur;
-  const vsl = TABS[tab].slots.find(x => x.kind === 'video');
-  if (tab === 'ref' && vmode === 'result' && !cur) vmode = 'side';
-  if (tab === 'ref') {
+  const hasGuideStage = tab === 'ref' || tab === 'repair';
+  const guide = hasGuideStage && res && vmode === 'wipe' ? (hg || cur) : cur;
+  const vsl = TABS[tab].slots.find(x => x.key === 'video');
+  if (hasGuideStage && vmode === 'result' && !cur) vmode = 'side';
+  if (hasGuideStage) {
     const g = guide ? playerHtml(fileUrl(guide.path), `data-guide ${guide.poster ? `poster="${fileUrl(guide.poster)}"` : ''} muted`) : '';
     const gtr = guide ? trimOf(guide) : null;
     if (res && guide && vmode === 'wipe') {
       html = `<div class="pane"><div class="wipe" id="wipe"><video id="wBase" src="${fileUrl(res)}" loop playsinline muted></video>
         <video id="wTop" data-guide src="${fileUrl(guide.path)}" loop playsinline muted style="position:absolute;inset:0;width:100%;height:100%;object-fit:fill;clip-path:inset(0 50% 0 0)"></video>
-        <div class="bar" id="wBar" style="left:50%"></div><span class="wl" style="left:10px">参考</span><span class="wl" style="right:10px">结果</span></div></div>`;
+        <div class="bar" id="wBar" style="left:50%"></div><span class="wl" style="left:10px">${tab === 'repair' ? '原片' : '参考'}</span><span class="wl" style="right:10px">结果</span></div></div>`;
     } else if (res && vmode === 'result') {
       html = mediaPane(res, '结果', true);
     } else {
@@ -1853,13 +2022,24 @@ function renderStage() {
     html = `<div class="pane"><div class="pane-label"><i></i>首帧</div>${f ? `<img class="media" src="${fileUrl(f.path)}">` : emptyHtml('首帧', '左侧放入（可选）')}</div>
       <div class="pane"><div class="pane-label"><i></i>尾帧</div>${l ? `<img class="media" src="${fileUrl(l.path)}">` : emptyHtml('尾帧', '左侧放入（可选）')}</div>`;
     if (res) tl += `<div class="seg-mini"><button data-view="result">${ic('single', 's')}结果</button><button data-view="frames" class="on">${ic('frames', 's')}首尾帧</button></div>`;
+  } else if (tab === 'stitch' && (!res || vmode === 'inputs')) {
+    const va = (s.assets.video_a || [])[0] || (h && h.form && h.form.assets && h.form.assets.video_a ? h.form.assets.video_a[0] : null);
+    const vb = (s.assets.video_b || [])[0] || (h && h.form && h.form.assets && h.form.assets.video_b ? h.form.assets.video_b[0] : null);
+    const seam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
+    const durA = va && va.meta && va.meta.duration ? ` · ${secs(va.meta.duration)}` : '';
+    const durB = vb && vb.meta && vb.meta.duration ? ` · ${secs(vb.meta.duration)}` : '';
+    html = `<div class="pane"><div class="pane-label"><i></i>前段视频（视频 1${durA}）· 尾部 ${seam.toFixed(1)}s 重绘</div>${va ? playerHtml(fileUrl(va.path), `${va.poster ? `poster="${fileUrl(va.poster)}"` : ''} muted`) : emptyHtml('前段视频（视频 1）', '在左侧拖入或选择第 1 段视频')}</div>
+      <div class="pane"><div class="pane-label"><i></i>后段视频（视频 2${durB}）· 首部 ${seam.toFixed(1)}s 重绘</div>${vb ? playerHtml(fileUrl(vb.path), `${vb.poster ? `poster="${fileUrl(vb.poster)}"` : ''} muted`) : emptyHtml('后段视频（视频 2）', '在左侧拖入或选择第 2 段视频')}</div>`;
+    if (res) tl += `<div class="seg-mini"><button data-view="result">${ic('single', 's')}拼接结果</button><button data-view="inputs" class="on">${ic('cols', 's')}前后原片</button></div>`;
+    if (s.assets.video_a.length || s.assets.video_b.length) tl += `<button class="gbtn" id="stitchSwap" title="互换前段和后段视频顺序">⇄ 交换前后</button>`;
   } else {
-    html = res ? mediaPane(res, tab === 'img' ? '图片' : '结果', true)
+    html = res ? mediaPane(res, tab === 'img' ? '图片' : tab === 'stitch' ? '拼接结果' : '结果', true)
       : (h && h.status !== 'done') ? `<div class="pane">${errHtml(h)}</div>`
       : (STATUS.current && STATUS.current.tab === tab && STATUS.current.has_preview && STATUS.current.preview_seq > 0)
         ? resultPlaceholder(null, null)
         : `<div class="pane">${introHtml()}</div>`;
     if (res && tab === 'fl') tl += `<div class="seg-mini"><button data-view="result" class="on">${ic('single', 's')}结果</button><button data-view="frames">${ic('frames', 's')}首尾帧</button></div>`;
+    if (res && tab === 'stitch') tl += `<div class="seg-mini"><button data-view="result" class="on">${ic('single', 's')}拼接结果</button><button data-view="inputs">${ic('cols', 's')}前后原片</button></div>`;
   }
   if (res) tl += `<button class="gbtn" id="fullBtn" title="全屏查看">${ic('max', 's')}</button>`;
   if (h) tl += `<button class="gbtn" id="clrPrev" title="清空预览，回到空白。成片还在历史里">${ic('x', 's')}清除预览</button>`;
@@ -1869,6 +2049,7 @@ function renderStage() {
   const ambEl = $('#amb'); if (amb) ambEl.style.backgroundImage = `url('${fileUrl(amb)}')`; ambEl.classList.toggle('on', !!amb);
   bindStage(guide);
   renderResbar(h);
+  const sw = $('#stitchSwap'); if (sw) sw.onclick = () => { const tmp = s.assets.video_a; s.assets.video_a = s.assets.video_b; s.assets.video_b = tmp; save(); renderAssets(); renderStage(); renderComposerBar(); };
   const cp = $('#clrPrev'); if (cp) cp.onclick = () => { sel[tab] = '-'; save(); renderStage(); renderDock(true); };   // '-' = 特意清空，切换页面回来也不自动选最新的
 }
 // 把一条历史放到中间预览（不在当前页的先切过去）
@@ -1905,7 +2086,7 @@ function bindPlayers(root, guide) {
       const setMute = m => { v.muted = m; pm.innerHTML = ic(m ? 'mute' : 'vol', 's'); };
       const start = () => { if (tr && (v.currentTime < tr.s || v.currentTime >= tr.e)) v.currentTime = tr.s; v.play().catch(() => { }); };
       v.loop = true; setMute(true);
-      if (tr) v.addEventListener('timeupdate', () => { if (v.currentTime >= tr.e - 0.03) v.currentTime = tr.s; });   // 参考视频只循环截取的那一段
+      if (tr) v.addEventListener('timeupdate', () => { if (!v.paused && !($('#track') && $('#track').dataset.scrubbing) && v.currentTime >= tr.e - 0.03) v.currentTime = tr.s; });   // 参考视频只在播放到选区末尾时循环
       v.readyState >= 1 ? start() : v.addEventListener('loadedmetadata', start, { once: true });
       pl.addEventListener('mouseenter', () => {
         setMute(false);
@@ -1969,8 +2150,9 @@ function bindStage(guide) {
     const tr = trimOf(guide);
     gv.addEventListener('loadedmetadata', () => { gv.currentTime = tr.s; });
     gv.addEventListener('timeupdate', () => {
-      if (gv.currentTime < tr.s - 0.05 || gv.currentTime > tr.e) gv.currentTime = tr.s;
-      const ph = $('#ph'); if (ph) ph.style.left = gv.currentTime / tr.d * 100 + '%';
+      const scrubbing = !!($('#track') && $('#track').dataset.scrubbing);
+      if (!scrubbing && !gv.paused && gv.currentTime > tr.e) gv.currentTime = tr.s;
+      const ph = $('#ph'); if (ph && !scrubbing) ph.style.left = (tr.d ? clamp(gv.currentTime / tr.d, 0, 1) * 100 : 0) + '%';
     });
   }
   const sp = $('#syncPlay');
@@ -1997,9 +2179,10 @@ function bindStage(guide) {
 }
 function lightbox(p) {
   const el = document.createElement('div'); el.className = 'lightbox';
-  el.innerHTML = (isImg(p) ? `<img src="${fileUrl(p)}">` : `<video src="${fileUrl(p)}" controls autoplay loop></video>`) + `<button class="ibtn close">${ic('x')}</button>`;
+  el.innerHTML = (isImg(p) ? `<img src="${fileUrl(p)}">` : playerHtml(fileUrl(p), 'autoplay')) + `<button class="ibtn close">${ic('x')}</button>`;
   el.onclick = e => { if (e.target === el || e.target.closest('.close')) el.remove(); };
   document.body.appendChild(el);
+  if (!isImg(p)) bindPlayers(el);
 }
 
 // —— 结果信息条
@@ -2007,11 +2190,11 @@ function renderResbar(h) {
   const bar = $('#resbar');
   if (!h || h.status !== 'done') { bar.classList.add('hidden'); $('#resMeta').classList.add('hidden'); return; }
   const r = h.result || {}, m = h.out_meta || {}, req = h.request || {}, sent = h.request_sent || {};
-  const took = h.finished_at && h.started_at ? h.finished_at - h.started_at : (r.wall_ms || 0) / 1000;
+  const took = h.finished_at && (h.render_started || h.started_at) ? h.finished_at - (h.render_started || h.started_at) : (r.wall_ms || 0) / 1000;
   const chips = [
     !isImg(h.out) && m.duration ? ['clock', '时长', secs(m.duration)] : null,
     [isImg(h.out) ? 'image' : 'video', '尺寸', `${r.width || m.width}×${r.height || m.height}`],
-    ['zap', '用时', mmss(took)],
+    ['zap', '用时', fmtTook(took)],
     ['dice', '种子', req.seed === -1 ? '随机' : req.seed],
   ].filter(Boolean);
   const ckN = shortName(h.profile && h.profile.checkpoint).replace(/^minimax_h3_/, '');
@@ -2025,6 +2208,7 @@ function renderResbar(h) {
     + `<span class="wide"><u title="${esc(ckN)}"><b>${esc(ckN)}</b><em>模型</em></u>${loH}</span>`;
   $('#resMeta').classList.remove('hidden');
   bar.innerHTML = A('star', 'star', h.star ? '已收藏' : '收藏', '收藏', h.star) + A('again', 'redo', '再来', '同样参数换个种子再来一次') + A('reuse', 'copy', '复用', '把这条的参数和素材填回去')
+    + (isNew() && h.status === 'done' && !isImg(h.out) ? A('repair', 'scissors', '局部修补', '坏段局部夹心重绘：只重画中间出问题的几秒并双向锚定拼回原长视频，其余画面零损') : '')
     + (isNew() && h.status === 'done' ? A('fix', 'users', '修脸', 'FaceFix：逐帧找脸，只把脸那一块放大高清重画再贴回去，其余画面和声音不动。会排一个新任务，原片保留') : '')
     + (!isImg(h.out) ? A('frame', 'frame', '接续', '截结果的最后一帧，放进首尾帧页继续生成') : A('toref', 'send', '当人物图', '把这张图放进人物替换页的人物图'))
     + A('open', 'folder', '文件夹', '打开所在文件夹') + `<a class="act" href="${fileUrl(h.out, 1)}" title="下载">${ic('download')}<span>下载</span></a>`;
@@ -2048,6 +2232,7 @@ async function resultAction(a, h) {
       inpaint: h.inpaint || undefined, refmods: h.refmods || undefined, autofix: h.autofix || undefined, blur: typeof h.blur === 'string' ? h.blur : undefined, extras: h.extras || undefined });
   }
   if (a === 'reuse') reuse(h);
+  if (a === 'repair') openRepairModal(h);
   if (a === 'fix') { const r = await api('/api/facefix', { id: h.id }); toast(r.ok ? '修脸任务已排进队列，修好的会作为新的一条出现在历史里' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); }
   if (a === 'open') api('/api/open', { path: h.out });
   if (a === 'frame') {
@@ -2059,6 +2244,72 @@ async function resultAction(a, h) {
     const r = { path: h.out, name: shortName(h.out) + '.png', kind: 'image', meta: h.out_meta, poster: h.poster };
     addItem('ref', 'pics', r); switchTab('ref'); toast('已加入人物图');
   }
+}
+async function openRepairModal(h) {
+  if (!h || !h.out || isImg(h.out)) return;
+  const f = h.form ? deep(h.form) : {};
+  const dur = +(h.out_meta && h.out_meta.duration) || 10;
+  const defStart = Math.max(0, +(dur * 0.35).toFixed(1));
+  const defEnd = Math.min(dur, +(defStart + Math.min(4, Math.max(1, dur * 0.25))).toFixed(1));
+  const next = fillState('repair', {
+    ckpt: f.ckpt || (h.profile && h.profile.checkpoint) || '',
+    preset: (TABS.repair.presets.some(p => p.id === f.preset) ? f.preset : 'turbo8'),
+    pika: f.pika,
+    plora: f.plora || {},
+    plstr: f.plstr || {},
+    loras: Array.isArray(f.loras) ? f.loras : [],
+    refmods: Array.isArray(f.refmods) ? f.refmods : (Array.isArray(h.refmods) ? deep(h.refmods) : []),
+    prompt: (h.prompt_sent || (h.request && h.request.prompt) || f.prompt || '').trim(),
+    neg: (h.request && h.request.prompt_neg) || f.neg || '',
+    showNeg: !!((h.request && h.request.prompt_neg) || f.neg),
+    autoFill: false,
+    sampler: f.sampler || '',
+    steps: f.steps ?? '',
+    cfg: f.cfg ?? '',
+    shiftV: f.shiftV ?? '',
+    shiftA: f.shiftA ?? '',
+    refSize: f.refSize || '',
+    winOn: !!f.winOn,
+    winFrames: f.winFrames || 141,
+    winOverlap: f.winOverlap || WIN_OV,
+    repairPad: f.repairPad ?? 1.5,
+    repairDenoise: f.repairDenoise ?? 1.0,
+  });
+  // 待修补视频直接载入完整时间轴舞台
+  next.assets.video = [{
+    path: h.out,
+    name: baseName(h.out),
+    kind: 'video',
+    poster: h.poster || '',
+    meta: h.out_meta ? deep(h.out_meta) : { duration: dur },
+    trim: { s: defStart, e: defEnd },
+    repSegs: [],
+  }];
+  // 参考图（优先原表单，兜底从 request.refs 还原）
+  if (f.assets && Array.isArray(f.assets.pics) && f.assets.pics.length) {
+    next.assets.pics = deep(f.assets.pics);
+  } else if (h.request && Array.isArray(h.request.refs)) {
+    next.assets.pics = h.request.refs
+      .map(r => String(r || '').replace(/:(max|prompt|match|w[\d,-]+|\d+(\.\d+)?mp)$/i, ''))
+      .filter(p => /\.(png|jpe?g|webp|bmp|gif)$/i.test(p))
+      .map(p => ({ path: p, name: baseName(p), kind: 'image' }));
+  }
+  // 动作参考视频（保留裁剪起始偏移量）
+  const refOffset = +(h.trim && h.trim.start) || +(h.repair && h.repair.ref_offset) || 0;
+  if (f.assets && Array.isArray(f.assets.refvid) && f.assets.refvid[0]) {
+    next.assets.refvid = [{ ...deep(f.assets.refvid[0]), refOffset }];
+  } else if (h.tab !== 'repair' && f.assets && Array.isArray(f.assets.video) && f.assets.video[0]) {
+    next.assets.refvid = [{ ...deep(f.assets.video[0]), refOffset }];
+  } else if ((h.trim && h.trim.path) || (h.repair && h.repair.ref_video)) {
+    const rp = (h.trim && h.trim.path) || h.repair.ref_video;
+    next.assets.refvid = [{ path: rp, name: baseName(rp), kind: 'video', refOffset }];
+  }
+  ST.repair = next;
+  sel.repair = '-';
+  closePop(); closeSheet();
+  save();
+  switchTab('repair');
+  toast('已载入该成片及原参数到「视频局部重绘」，请直接在时间轴框选坏段', 'info', 4500);
 }
 function reuse(h) {
   if (!h || !h.form) return;
@@ -2299,12 +2550,13 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   const T = TABS[tab], s = S(), pr = presetOf();
   if (!o || o.relay) {
     const miss = T.need(s); if (miss) throw new Error(miss);
-    if (!o && !s.prompt.trim()) throw new Error('先写提示词');
+    if (!o && tab !== 'stitch' && !s.prompt.trim()) throw new Error('先写提示词');
   }
   const prof = profileOf();
   if (!prof.checkpoint) throw new Error('没有找到主模型，检查设置里的模型目录');
   for (const l of presetLoras()) if (!l.file) throw new Error(`「${pr.name}」要用的 LoRA 不在模型目录里：${baseName(l.want)}。放进 models/loras，或在下面的 LoRA 里点它另选一个文件`);
-  const req = { prompt: o ? o.prompt : s.prompt.trim() };
+  const defaultStitchPrompt = '平滑自然地衔接前后两段画面，保持人物外貌、服装、场景光线、色调与镜头运动连贯过渡，动作流畅自然，无跳切或崩坏，真实画质。';
+  const req = { prompt: o ? o.prompt : (s.prompt.trim() || (tab === 'stitch' ? defaultStitchPrompt : '')) };
   const nVids = tab === 'ref' ? Math.min((s.assets.vids || []).length, slotMax(T.slots.find(x => x.key === 'vids') || {})) : 0;
   if (nVids && !guideOf() && !o) throw new Error('附加参考视频要和中间的参考视频一起用：先放一段参考视频');
   if (s.neg.trim()) req.prompt_neg = s.neg.trim();
@@ -2318,6 +2570,8 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
     const refs = [];
     T.slots.forEach(sl => s.assets[sl.key].forEach((x, i) => {
       if (i >= slotMax(sl) || sl.plain) return;             // 换回旧引擎后，多出来的音频不发；遮罩、底图不算参考素材
+      if (tab === 'repair' && sl.key === 'video') return;   // 视频局部重绘：待修补视频当夹心底片，不放进 refs
+      if (tab === 'stitch' && (sl.key === 'video_a' || sl.key === 'video_b')) return;  // 视频拼接：前后两段视频走 stitch 合并与夹心重绘
       if (inpOn && sl.kind === 'video') return;             // 局部重绘：参考视频当底片用，不再当参考
       if (o && sl.key === 'pics' && o.pics && !o.pics.includes(i + 1)) return;
       if (o && sl.kind === 'video' && (!o.video || o.pass)) return;
@@ -2333,26 +2587,61 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
     if (refs.length) req.refs = refs;
     if (o && o.first && s.assets.pics[o.first - 1]) req.first_frame = s.assets.pics[o.first - 1].path;
   }
+  let repairObj = null, stitchObj = null;
   const g = tab === 'ref' && (o && !o.relay ? (o.video && guideOf() ? { ...guideOf(), trim: { s: o.video.s, e: o.video.e } } : null) : guideOf());
-  if (g && o && o.pass) trim = { path: g.path, start: o.video.s, end: o.video.e };
-  else if (g) {
+  if (tab === 'repair') {
+    const target = guideOf();
+    if (!target) throw new Error('先在中间拖入或上传一段待修补视频');
+    const rc = repairCalc(target, s);
+    const savedSegs = Array.isArray(target.repSegs) ? target.repSegs.filter(x => x && x.e - x.s >= 0.2) : [];
+    const segs = savedSegs.length
+      ? savedSegs.map(x => ({ start: +x.s.toFixed(3), end: +x.e.toFixed(3) }))
+      : [{ start: +rc.start.toFixed(3), end: +rc.end.toFixed(3) }];
+    if (!segs.length || segs.some(x => x.end - x.start < 0.2)) throw new Error('坏段时长太短，请至少选择 0.2 秒以上');
+    const rv = (s.assets.refvid || [])[0];
+    repairObj = {
+      src_out: target.path,
+      start: segs[0].start,
+      end: segs[0].end,
+      segments: segs,
+      pad: rc.pad,
+      denoise: clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0),
+      ref_video: rv ? rv.path : '',
+      ref_offset: rv ? (+rv.refOffset || 0) : 0,
+    };
+    req.frames = rc.totalF;
+    req.audio = 'none';
+  } else if (tab === 'stitch') {
+    const va = (s.assets.video_a || [])[0], vb = (s.assets.video_b || [])[0];
+    if (!va || !vb) throw new Error('请先在左侧放入前段视频和后段视频');
+    const seam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
+    const pad = clamp(Number(s.stitchPad ?? 1.0) || 1.0, 0.3, 3.0);
+    const denoise = clamp(Number(s.stitchDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+    stitchObj = { video_a: va.path, video_b: vb.path, seam, pad, denoise };
+    req.frames = framesFor(seam * 2 + pad * 2);
+    req.audio = 'none';
+  } else if (g && o && o.pass) {
+    trim = { path: g.path, start: o.video.s, end: o.video.e };
+  } else if (g) {
     // 参考片段按「要生成的帧数」截（比选区多出不到一秒），成片出来后再裁回选区的长度
     const tr = trimOf(g), need = trimFrames(g) / FPS, cl = cutLen(g);
     trim = { path: g.path, start: tr.s, end: Math.min(tr.d, tr.s + need + 0.05), need };
     if (need - cl > 0.02) cut = +cl.toFixed(3);
   }
-  const sz = currentSize(); if (sz.size) req.size = sz.size;
-  if (!T.image) req.frames = o ? (o.frames || (g ? trimFrames(g) : framesFor(o.len))) : refFrames();
-  if (o && !o.frames && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
-  if (!o && !g && !T.image && req.frames / FPS - s.sec > 0.02) cut = s.sec;     // 选的整秒数比生成的帧短：出片后裁回去
-  if (T.audio) req.audio = (o && o.audio) || s.audio;
-  if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
-  if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
-  if (!g && req.audio === 'forced' && ((o && !o.relay) || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
-  if (tab === 'ref' && req.audio === 'forced' && s.audioWin.on && cap('audio_win')) {        // 原片声音只锁一段
-    const a = Math.max(0, +s.audioWin.s || 0), b = s.audioWin.e === '' ? req.frames / FPS : +s.audioWin.e;
-    if (!(b > a)) throw new Error('原片声音只锁一段：结束时间要比开始晚');
-    req.audio = `forced:${a.toFixed(2)}s-${Math.min(b, req.frames / FPS).toFixed(2)}s`;
+  if (tab !== 'repair' && tab !== 'stitch') {
+    const sz = currentSize(); if (sz.size) req.size = sz.size;
+    if (!T.image) req.frames = o ? (o.frames || (g ? trimFrames(g) : framesFor(o.len))) : refFrames();
+    if (o && !o.frames && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
+    if (!o && !g && !T.image && req.frames / FPS - s.sec > 0.02) cut = s.sec;     // 选的整秒数比生成的帧短：出片后裁回去
+    if (T.audio) req.audio = (o && o.audio) || s.audio;
+    if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
+    if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
+    if (!g && req.audio === 'forced' && ((o && !o.relay) || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
+    if (tab === 'ref' && req.audio === 'forced' && s.audioWin.on && cap('audio_win')) {        // 原片声音只锁一段
+      const a = Math.max(0, +s.audioWin.s || 0), b = s.audioWin.e === '' ? req.frames / FPS : +s.audioWin.e;
+      if (!(b > a)) throw new Error('原片声音只锁一段：结束时间要比开始晚');
+      req.audio = `forced:${a.toFixed(2)}s-${Math.min(b, req.frames / FPS).toFixed(2)}s`;
+    }
   }
   // 分镜 md 的块：写了 @continue / 不分段就照写的来；没写的跟页面上的开关
   if (T.window && !(o && o.relay) && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
@@ -2376,6 +2665,8 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: o ? { ...deep(s), prompt: o.prompt, autoFill: false } : deep(s), trim, cut, expand: (!o || o.relay) && !!(s.autoFill && canFill()), looks: looksOf(tab),
     autofix: !o && tab === 'ref' && isNew() && !inpOn && !!s.autoFix,
     inpaint: inpOn ? { mode: inpOn, mask: inpOn === 'mask' ? s.assets.mask[0].path : '', canvas: tab === 'img' ? s.assets.canvas[0].path : '', grow: +I.grow || 0, feather: +I.feather || 0, invert: !!I.invert, denoise: +I.denoise || 1, facefix: !!I.facefix } : null,
+    repair: repairObj,
+    stitch: stitchObj,
     refmods: isNew() ? (s.refmods || []).filter(x => x.name).map(x => ({ name: x.name, strength: +x.strength, copies: +x.copies || 1 })) : [],
     blur: (!inpOn && tab === 'ref' && g && !(o && o.pass) && (o && o.blur != null ? o.blur : s.faceBlur)) || null, extras }));
 }
@@ -2386,7 +2677,7 @@ async function enqueue(job) {
 }
 async function submit() {
   if (MDM && tab === 'ref') return runShotMd();
-  if (!TABS[tab].image) {
+  if (!TABS[tab].image && tab !== 'repair' && tab !== 'stitch') {
     const rl = parseRelayPrompt(S().prompt || '');
     if (rl.segs.length) return runRelay(rl);
   }
@@ -2491,26 +2782,75 @@ function renderStatus() {
       if (idx === 2 && !WN.phase) eta = '采样第 1 步…'; if (per > 0 && idx === 2) { const left = (1 - f) * n * S * WN.unit_ms / 1000; eta = (WN.frac || 0) >= 1 ? '采样完成，准备解码' : `采样约剩 ${mmss(Math.max(1, left))}`; }
       if (idx > 2 || stage === '收尾') eta = idx === 3 ? '正在解码，一般几秒到几十秒' : '快好了';
     }
+    const RS = (cur.repair_seg && cur.repair_seg.total > 1) ? cur.repair_seg : ((cur.repair_count > 1 && cur.tab === 'repair') ? { index: 1, total: cur.repair_count, phase: 'prep', start: 0, end: 0, segments: [] } : null);
     const pvOk = !!(cur.has_preview && cur.preview_seq > 0);
     const pvSrc = pvOk ? livePreviewUrl(cur) : '';
-    const barPct = fills != null ? Math.max(2, fills * 100) : pct;
+    let barPct = fills != null ? Math.max(2, fills * 100) : pct;
     const qLen = (STATUS.queue || []).length;
-    liveMeta = { stage, idx, WN, eta, pvOk, pvSrc, barPct, qLen };
+    let winTagText = WN ? (WN.phase === 'joint' ? `全段融合 (${WN.n} 段) · 步 ${WN.s}/${WN.steps}` : (WN.phase === 'seq' ? `第 ${WN.w}/${WN.n} 段 · 步 ${WN.s}/${WN.steps}` : `共 ${WN.n} 段 · 准备采样`)) : '';
+    let winShort = WN ? (WN.phase === 'joint' ? `融合 ${WN.s}/${WN.steps}` : (WN.phase === 'seq' ? `第 ${WN.w}/${WN.n} 段` : `共 ${WN.n} 段`)) : '';
+    let winTrackHtml = (WN && WN.n > 1) ? (() => {
+      const n = WN.n, showSegs = n <= 36;
+      const segsHtml = showSegs ? Array.from({ length: n }, (_, k) => {
+        const no = k + 1;
+        let cls = '', wPct = 0;
+        if (idx > 2) { cls = 'done'; wPct = 100; }
+        else if (WN.phase === 'joint') { cls = 'joint'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.steps || 1), 0.1, 1) * 100); }
+        else if (WN.phase === 'seq') {
+          if (no < WN.w) { cls = 'done'; wPct = 100; }
+          else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.seq || WN.steps || 1), 0.12, 1) * 100); }
+        }
+        return `<span class="run-wseg ${cls}" title="第 ${no}/${n} 段"><i style="width:${wPct}%"></i></span>`;
+      }).join('') : '';
+      const labelL = idx > 2 ? `全部 ${n} 段采样完成` : (WN.phase === 'joint' ? `正在全段协同融合（共 ${n} 段 · 第 ${WN.s}/${WN.steps} 步）` : (WN.phase === 'seq' ? `当前：第 ${WN.w} / ${n} 段（本段步 ${WN.s}/${WN.seq || WN.steps}）` : `分窗口模式 · 共 ${n} 段`));
+      return `${segsHtml ? `<div class="run-wtrack">${segsHtml}</div>` : ''}<div class="run-wmeta"><span>${labelL}</span><span>共 ${n} 段</span></div>`;
+    })() : '';
+    if (RS) {
+      const n = RS.total, curNo = clamp(RS.index || 1, 1, n);
+      const stpTot = (WN && WN.steps) || cur.preview_steps || cur.steps || 0;
+      const stpCur = (WN && WN.phase ? WN.s : 0) || cur.preview_step || 0;
+      const segFrames = RS.frames ? `${RS.frames} 帧 · ` : '';
+      let segFrac = RS.phase === 'prep' ? 0.04 : RS.phase === 'splice' ? 0.96
+        : (WN && fills != null ? clamp(fills, 0.05, 0.95)
+          : hasRealPct ? clamp(cur.progress / 100, 0.05, 0.95)
+          : (stpTot ? clamp(stpCur / stpTot, 0.08, 0.95) : 0.12));
+      barPct = clamp(((curNo - 1 + segFrac) / n) * 100, 2, 99);
+      const subWin = WN ? (WN.phase === 'joint' ? `${WN.n} 窗口融合 步 ${WN.s}/${WN.steps}` : WN.phase === 'seq' ? `窗口 ${WN.w}/${WN.n} 步 ${WN.s}/${WN.steps}` : `${WN.n} 窗口准备中`) : '';
+      const stpTxt = subWin || (stpTot ? `步 ${stpCur}/${stpTot}` : (RS.phase === 'splice' ? '拼回成片' : '处理中'));
+      winTagText = RS.phase === 'prep' ? `第 ${curNo}/${n} 段 · 准备遮罩` : RS.phase === 'splice' ? `第 ${curNo}/${n} 段 · 拼回成片` : `第 ${curNo}/${n} 段 · ${segFrames}${stpTxt}`;
+      winShort = `第 ${curNo}/${n} 段`;
+      if (WN && WN.phase) eta = `第 ${curNo}/${n} 段 · ${subWin}${eta ? ' · ' + eta : ''}`;
+      else if (stpTot) eta = `第 ${curNo}/${n} 段 · 本段 ${stpCur}/${stpTot} 步（总 ${Math.min(n * stpTot, (curNo - 1) * stpTot + stpCur)}/${n * stpTot} 步）`;
+      const segsHtml = n <= 36 ? Array.from({ length: n }, (_, k) => {
+        const no = k + 1, si = (RS.segments || [])[k];
+        let cls = '', wPct = 0;
+        if (no < curNo) { cls = 'done'; wPct = 100; }
+        else if (no === curNo) { cls = 'cur'; wPct = Math.round(clamp(segFrac, 0.12, 1) * 100); }
+        const tip = si ? `第 ${no}/${n} 段（${Number(si.start).toFixed(1)}–${Number(si.end).toFixed(1)}s）` : `第 ${no}/${n} 段`;
+        return `<span class="run-wseg ${cls}" title="${tip}"><i style="width:${wPct}%"></i></span>`;
+      }).join('') : '';
+      const rngTxt = (RS.end > RS.start) ? `${Number(RS.start).toFixed(1)}–${Number(RS.end).toFixed(1)}s · ` : '';
+      const phaseTxt = RS.phase === 'prep' ? '准备夹心遮罩' : RS.phase === 'splice' ? '拼回原成片' : (subWin || (stpTot ? `本段步 ${stpCur}/${stpTot}` : '正在局部重绘'));
+      const totalRight = stpTot ? `共 ${n} 段 · ${n * stpTot} 步` : `共 ${n} 段`;
+      winTrackHtml = `${segsHtml ? `<div class="run-wtrack">${segsHtml}</div>` : ''}<div class="run-wmeta"><span>当前：第 ${curNo} / ${n} 段（${rngTxt}${segFrames}${phaseTxt}）</span><span>${totalRight}</span></div>`;
+    }
+    liveMeta = { stage, idx, WN, RS, eta, pvOk, pvSrc, barPct, qLen, winTagText, winShort, winTrackHtml };
     if (_runMin) {
       run.classList.add('hidden');
       if (runMini) {
         runMini.classList.remove('hidden');
-        runMini.innerHTML = `<i class="rm-dot"></i><span class="rm-txt">${esc(TABS[cur.tab].short)}</span>${barPct != null ? `<span class="rm-pct num">${Math.round(barPct)}%</span>` : ''}<span class="rm-q num">${mmss(cur.elapsed)}${qLen ? ` · +${qLen} 排队` : ''}</span><button class="rm-btn" id="rmExp" title="展开进度条">展开</button><button class="rm-btn pri" id="rmTasks" title="打开任务中心">任务中心</button>`;
+        runMini.innerHTML = `<i class="rm-dot"></i><span class="rm-txt">${esc(TABS[cur.tab].short)}</span>${winShort ? `<span class="run-win-tag">${esc(winShort)}</span>` : ''}${barPct != null ? `<span class="rm-pct num">${Math.round(barPct)}%</span>` : ''}<span class="rm-q num">${mmss(cur.elapsed)}${qLen ? ` · +${qLen} 排队` : ''}</span><button class="rm-btn" id="rmExp" title="展开进度条">展开</button><button class="rm-btn pri" id="rmTasks" title="打开任务中心">任务中心</button>`;
         $('#rmExp', runMini).onclick = () => { _runMin = false; renderStatus(); };
         $('#rmTasks', runMini).onclick = () => switchPage('tasks');
       }
     } else {
       run.classList.remove('hidden');
       if (runMini) runMini.classList.add('hidden');
-      run.innerHTML = `<div class="run-top">${pvOk ? `<button class="run-pv" id="runPvBtn" title="点击主界面切到实时预览"><img src="${pvSrc}" alt=""></button>` : ''}<span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span>${barPct != null ? `<span class="pct num">${Math.round(barPct)}%</span>` : ''}<span class="grow"></span>
+      const customStage = /^(截取视频|脸部模糊|准备夹心遮罩|拼回原成片|合并原视频|准备拼接遮罩|重绘过渡片段|拼回完整成片)/.test(stage || '');
+      run.innerHTML = `<div class="run-top">${pvOk ? `<button class="run-pv" id="runPvBtn" title="点击主界面切到实时预览"><img src="${pvSrc}" alt=""></button>` : ''}<span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span>${winTagText ? `<span class="run-win-tag">${esc(winTagText)}</span>` : ''}${barPct != null ? `<span class="pct num">${Math.round(barPct)}%</span>` : ''}<span class="grow"></span>
         <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="minbtn" id="runMinBtn" title="最小化进度条">${ic('minus', 's')}</button><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${qLen ? `<button class="xbtn" id="runToTasks" title="打开任务中心管理排队任务">队列 ${qLen}</button><button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${qLen + 1}</button>` : ''}</div>
-        <div class="run-bar ${barPct == null ? 'indet' : ''}"><i style="width:${barPct != null ? barPct : 30}%"></i></div>
-        <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '采样' && WN && WN.phase ? `<small class="run-win">${WN.phase === 'joint' ? `${WN.n} 个窗口一起算 · 第 ${WN.s}/${WN.steps} 步` : `窗口 ${WN.w}/${WN.n} · 第 ${WN.s}/${WN.steps} 步`}</small>` : ''}</span>`).join('<em></em>')}</div>`;
+        <div class="run-bar ${barPct == null ? 'indet' : ''}"><i style="width:${barPct != null ? barPct : 30}%"></i></div>${winTrackHtml}
+        <div class="run-steps">${customStage ? `<span class="on">${esc(stage)}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
       $('#runX').onclick = () => cancelJob(cur.id);
       $('#runMinBtn').onclick = e => { e.stopPropagation(); _runMin = true; renderStatus(); };
       if ($('#runToTasks')) $('#runToTasks').onclick = () => switchPage('tasks');
@@ -2720,6 +3060,8 @@ function renderDock(force) {
   }).join('') + hist.map(h => {
     const d = new Date((h.finished_at || h.created_at) * 1000), m = h.out_meta || {};
     const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const took = (h.finished_at && (h.render_started || h.started_at)) ? (h.finished_at - (h.render_started || h.started_at)) : ((h.result && h.result.wall_ms) ? h.result.wall_ms / 1000 : 0);
+    const tookLabel = took > 0 ? fmtTook(took) : time;
     const isSel = (h.id === sel[tab] ? 'sel' : '') + (picked.has(h.id) ? ' pk' : '');
     const tool = pickMode ? `<span class="ck">${ic('check', 's')}</span>` : `<button class="fdel" data-del="${h.id}" title="删除">${ic('trash', 's')}</button><button class="fdel fpv" title="放到预览里看">${ic('play', 's')}</button>`;
     if (h.status !== 'done') return `<div class="fc txt ${isSel}" data-h="${h.id}">${tool}<span class="bd fail">${h.status === 'cancelled' ? '已取消' : '失败'}</span><p style="margin-top:14px">${esc(h.error || '')}</p></div>`;
@@ -2727,7 +3069,7 @@ function renderDock(force) {
     return `<div class="fc ${isSel}" data-h="${h.id}" style="--ar:${ar}">
       ${h.poster || isImg(h.out) ? `<img src="${fileUrl(h.poster || h.out)}" loading="lazy" alt="">` : `<video src="${fileUrl(h.out)}#t=0.5" muted preload="metadata"></video>`}<div class="shade"></div>
       ${h.star ? `<span class="st">${ic('star', 's')}</span>` : ''}${tool}
-      <div class="ft mono"><span>${time}</span><span>${!isImg(h.out) && m.duration ? m.duration.toFixed(1) + 's' : m.width ? m.width + '×' + m.height : ''}</span></div></div>`;
+      <div class="ft mono"><span title="生成耗时（完成于 ${time}）">${tookLabel}</span><span>${!isImg(h.out) && m.duration ? m.duration.toFixed(1) + 's' : m.width ? m.width + '×' + m.height : ''}</span></div></div>`;
   }).join('');
 }
 function bindDock() {
@@ -2759,6 +3101,7 @@ function bindDock() {
       ['复用参数和素材', () => reuse(h), 'copy'],
       ['再来一次（换种子）', () => resultAction('again', h), 'redo'],
     ];
+    if (h.status === 'done' && isNew() && !isImg(h.out)) items.push(['局部修补（坏段夹心重绘）', () => resultAction('repair', h), 'scissors']);
     if (h.status === 'done' && isNew()) items.push(['修脸（FaceFix）', () => resultAction('fix', h), 'users']);
     if (h.status === 'done' && cap('ups')) items.push(['超分…', () => upsMenu(e.clientX, e.clientY, h), 'max']);
     if (h.status === 'done') items.push([h.star ? '取消收藏' : '收藏', () => resultAction('star', h), 'star'], ['打开所在文件夹', () => api('/api/open', { path: h.out }), 'folder'], ['下载', () => { location.href = fileUrl(h.out, 1); }, 'download']);
@@ -3154,6 +3497,7 @@ const _lv = {
   prepPreview: null,
   prepOutAsset: null,
   prepView: 'video',
+  prepCmpMode: 'side',
   cutThreshold: 0.30,
   cutMinDur: 1.0,
   cutDuration: 0,
@@ -3254,9 +3598,11 @@ function renderTabs() {
 function moveInd() { const a = $('.tab.active'), ind = $('#tabInd'); if (a && ind) { ind.style.left = a.offsetLeft + 'px'; ind.style.width = a.offsetWidth + 'px'; } }
 // 每页顶部的横幅：封面图、标题、说明、要点
 const HERO = {
-  ref: { cover: 'mine-motion', tag: 'Ref2VA', p: '把参考视频里的人换成人物图里的人，或者让人物图里的人做视频里的动作。动作、镜头和声音跟着原视频走。', meta: [['video', '参考视频定动作'], ['image', '人物图定长相'], ['scissors', '截取最长 60 秒'], ['music', '保留原片声音']] },
+  ref: { cover: 'mine-motion', tag: 'Ref2VA', p: '把参考视频里的人换成人物图里的人，或者让人物图里的人做视频里的动作。动作、镜头和声音跟着原视频走。', meta: [['video', '参考视频定动作'], ['image', '人物图定长相'], ['scissors', '支持任意时长分窗口'], ['music', '保留原片声音']] },
   fl: { cover: 'tool-video-extend', tag: 'FL2VA', p: '给出第一帧和最后一帧，中间怎么动交给模型。首尾帧都可以只给一张。', meta: [['frame', '首帧 / 尾帧'], ['zap', 'Turbo 8 步'], ['music', '自动配声音']] },
   t2v: { cover: 'tool-video-generation', tag: 'T2VA', p: '只写文字，生成带声音的视频。可以写台词，让人物开口说话。', meta: [['doc', '纯文字'], ['mic', '台词对口型'], ['music', '自动配声音']] },
+  repair: { cover: 'mine-motion', tag: 'Sandwich Repair', p: '导入任意视频并在时间轴框选坏段，自动加前后 1.5 秒缓冲夹心重绘，支持重新挂 RefMod、参考图、动作参考与提示词，完成后自动拼回原片。', meta: [['scissors', '坏段精准修补'], ['layers', '±1.5s 夹心缓冲'], ['users', '支持 RefMod / 参考图'], ['music', '自动拼回保原声']] },
+  stitch: { cover: 'tool-video-extend', tag: 'Seamless Stitch', p: '选择前后两段视频，自动取前片尾部 1.5 秒与后片首部 1.5 秒共 3 秒进行夹心重绘过渡，消除硬切跳变并拼回完整长视频。', meta: [['frames', '前尾+后首 3s 重绘'], ['layers', '前后锚点平滑衔接'], ['users', '支持 RefMod / 参考图'], ['music', '自动拼接保原声']] },
   img: { cover: 'tool-image-generation', tag: 'H3 Image', p: '文字生图，也可以放参考图来改图。分辨率最高 16MP，一次可以出多张。', meta: [['image', '参考图可选'], ['max', '最高 16MP'], ['layers', '一次多张']] },
 };
 function renderHero() {
@@ -3316,7 +3662,7 @@ async function init() {
   document.addEventListener('click', e => { if ($('#navMenu') && !e.target.closest('#navMenu') && !e.target.closest('#navCreateWrap') && !e.target.closest('#navLongvidWrap')) closeNavMenu(); });
   document.addEventListener('keydown', e => {
     if (e.ctrlKey && e.key === 'Enter' && page === 'create') { e.preventDefault(); submit(); }
-    if (e.altKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); switchTab(TAB_IDS[+e.key - 1]); }
+    if (e.altKey && /^[1-9]$/.test(e.key) && +e.key <= TAB_IDS.length) { e.preventDefault(); switchTab(TAB_IDS[+e.key - 1]); }
     if (e.key === 'Escape') { closeNavMenu(); closeSheet(); closePop(); $('#menu')?.remove(); $('.lightbox')?.remove(); closeDrawer(); }
   });
   addEventListener('resize', () => { closeNavMenu(); moveInd(); if (sheetKey) placeSheet(); });
@@ -3537,7 +3883,7 @@ function planShotMd(md) {
       else if (p.vs >= d - 0.05) p.bad = `超出参考视频的长度（${d.toFixed(1)} 秒）`;
       else { p.ve = Math.min(p.ve, d); p.len = p.ve - p.vs; }
     }
-    if (!p.bad && !b.pass && p.len > MAXF / FPS + 0.02) p.bad = `这一块 ${p.len.toFixed(1)} 秒，一次最多 ${(MAXF / FPS).toFixed(0)} 秒`;
+    if (!p.bad && !b.pass && !win && p.len > MAXF / FPS + 0.02) p.bad = `这一块 ${p.len.toFixed(1)} 秒，未开分窗口一次最多 ${(MAXF / FPS).toFixed(0)} 秒`;
     const want = (b.pics || []).concat(b.first ? [b.first] : []);
     if (!p.bad && !b.pass && want.some(i => i > np)) p.bad = `要用图片 ${Math.max(...want)}，现在只放了 ${np} 张人物图`;
     p.frames = b.pass ? Math.round(p.len * FPS) : framesFor(p.len);
@@ -3994,11 +4340,12 @@ async function previewBlur() {
   if (!r.ok) return toast(r.error || '预览失败', 'err', 6000);
   const st = r.stats || {}, gaps = st.gaps || [];
   const el = document.createElement('div'); el.className = 'lightbox';
-  el.innerHTML = `<video src="${fileUrl(r.path)}" controls autoplay loop></video><button class="ibtn close">${ic('x')}</button>
+  el.innerHTML = `${playerHtml(fileUrl(r.path), 'autoplay')}<button class="ibtn close">${ic('x')}</button>
     <div class="lb-note">${st.found ? `脸部模糊 ${esc(st.text || '')} · ${st.found}/${st.frames} 帧找到了脸` : '这一段没有找到脸，不会做模糊'}${
       gaps.length ? ` · 没找到脸的时间段：${gaps.slice(0, 8).map(([a, b]) => `${a.toFixed(1)}–${b.toFixed(1)} 秒`).join('、')}${gaps.length > 8 ? '…' : ''}` : (st.found ? ' · 全程都找到了' : '')}</div>`;
   el.onclick = e => { if (e.target === el || e.target.closest('.close')) el.remove(); };
   document.body.appendChild(el);
+  bindPlayers(el);
 }
 
 // 模型有问题时的弹窗：说明 + 去哪里下（用系统浏览器打开）
@@ -4209,31 +4556,14 @@ function renderLvPrepPane() {
         <div class="lv-card">
           <div class="lv-sec-t"><span>原视频与效果对比</span><span class="prep-cmp-tools" id="prepCmpTools"><small>完成后自动存入素材库</small></span></div>
           <div id="prepProg"></div>
-          <div class="prep-cmp" id="prepCompare">
-            <div class="prep-cmp-box" id="prepOrigBox">
-              <div class="prep-cmp-head"><b id="prepOrigTitle">原视频</b><button class="link hidden" id="prepUseCurT" title="将原视频当前播放时间设为单帧预览时间点">取当前时间</button></div>
-              <div class="prep-cmp-media" id="prepOrigMedia"></div>
-            </div>
-            <div class="prep-cmp-box" id="prepProcBox">
-              <div class="prep-cmp-head"><b id="prepProcTitle">对比预览</b><button class="link hidden" id="prepToggleCmpView"></button></div>
-              <div class="prep-cmp-media" id="prepProcMedia"></div>
-            </div>
+          <div class="prep-stage-wrap" id="prepStageWrap">
+            <div class="prep-stage duo" id="prepStage"></div>
+            <div class="prep-stage-tools" id="prepStageTools"></div>
           </div>
           <div id="prepOutBar"></div>
         </div>
       </div>
     </div>`;
-    $('#prepUseCurT', pane).onclick = () => {
-      const ov = $('#prepOrigVid', pane);
-      if (!ov) return;
-      _prepCfg.t_sec = +(ov.currentTime || 0).toFixed(1);
-      renderLvPrepOpts();
-      toast(`已将预览时间点设为 ${_prepCfg.t_sec.toFixed(1)}s`, 'info');
-    };
-    $('#prepToggleCmpView', pane).onclick = () => {
-      _lv.prepView = _lv.prepView === 'video' ? 'preview' : 'video';
-      renderLvPrepCompare();
-    };
     $('#prepPvBtn', pane).onclick = async () => {
       if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
       if (!(_lv.stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
@@ -4286,88 +4616,128 @@ function renderLvPrepPane() {
 
 function renderLvPrepCompare() {
   const pane = $('#lvPanePrep'); if (!pane || !pane.dataset.init) return;
-  const origTitle = $('#prepOrigTitle', pane), origMedia = $('#prepOrigMedia', pane), useCurBtn = $('#prepUseCurT', pane);
-  const procTitle = $('#prepProcTitle', pane), procMedia = $('#prepProcMedia', pane), togBtn = $('#prepToggleCmpView', pane);
-  const tools = $('#prepCmpTools', pane), outBar = $('#prepOutBar', pane);
+  const st = $('#prepStage', pane), stTools = $('#prepStageTools', pane);
+  const headTools = $('#prepCmpTools', pane), outBar = $('#prepOutBar', pane);
   const curV = _lv.videos.find(x => x.path === _lv.curPath);
-
-  // 左侧：原视频播放器（仅在路径变更时重建，避免轮询打断播放）
-  if (_lv.curPath) {
-    const durStr = curV && curV.meta && curV.meta.duration ? ` (${curV.meta.duration.toFixed(1)}s)` : '';
-    origTitle.textContent = `原视频 · ${curV ? curV.name : _lv.curPath.split(/[\\/]/).pop()}${durStr}`;
-    useCurBtn.classList.remove('hidden');
-    if (origMedia.dataset.src !== _lv.curPath) {
-      origMedia.dataset.src = _lv.curPath;
-      origMedia.innerHTML = `<video id="prepOrigVid" src="${fileUrl(_lv.curPath)}" controls playsinline preload="metadata"></video>`;
-    }
-  } else {
-    origTitle.textContent = '原视频';
-    useCurBtn.classList.add('hidden');
-    origMedia.dataset.src = '';
-    origMedia.innerHTML = '<div class="prep-cmp-empty">请先在上方选择或上传一段视频</div>';
-  }
-
-  // 右侧：对比视频 或 单帧预览
   const hasVid = !!(_lv.prepOutAsset && _lv.prepOutAsset.asset);
   const hasPv = !!_lv.prepPreview;
   const showVid = hasVid && (_lv.prepView === 'video' || !hasPv);
   const showPv = hasPv && !showVid;
+  const canWipe = !!(_lv.curPath && (showVid || (showPv && _lv.prepPreview.orig_url)));
+  let mode = _lv.prepCmpMode || 'side';
+  if (!canWipe && mode !== 'side') mode = 'side';
 
-  if (hasVid && hasPv) {
-    togBtn.classList.remove('hidden');
-    togBtn.textContent = showVid ? '查看单帧预览' : '切回对比视频';
-  } else {
-    togBtn.classList.add('hidden');
-  }
+  const cmpKey = [
+    _lv.curPath || '',
+    showVid ? ('v:' + _lv.prepOutAsset.asset.path) : (showPv ? ('p:' + _lv.prepPreview.proc_url) : 'none'),
+    mode,
+    hasVid && hasPv ? 'both' : 'one',
+  ].join('|');
 
-  if (showVid) {
-    const { asset, provider } = _lv.prepOutAsset;
-    procTitle.textContent = `对比视频 · ${asset.name}${provider || ''}`;
-    if (procMedia.dataset.src !== asset.path) {
-      procMedia.dataset.src = asset.path;
-      procMedia.innerHTML = `<video id="prepProcVid" src="${fileUrl(asset.path)}" controls playsinline loop preload="metadata"></video>`;
-    }
-  } else if (showPv) {
-    const pv = _lv.prepPreview;
-    procTitle.textContent = `单帧效果 (${pv.t_sec.toFixed(1)}s · ${pv.meta})`;
-    const pvKey = 'pv:' + pv.proc_url;
-    if (procMedia.dataset.src !== pvKey) {
-      procMedia.dataset.src = pvKey;
-      procMedia.innerHTML = `<img src="${pv.proc_url}" alt="单帧预处理效果">`;
-    }
-  } else {
-    procTitle.textContent = '对比视频';
-    procMedia.dataset.src = '';
-    procMedia.innerHTML = '<div class="prep-cmp-empty">点击左侧「单帧预览」查看单帧效果，<br>或「开始预处理整段视频」在此并排播放对比视频。</div>';
-  }
+  if (st.dataset.cmpKey !== cmpKey) {
+    st.dataset.cmpKey = cmpKey;
+    const origName = curV ? curV.name : (_lv.curPath ? _lv.curPath.split(/[\\/]/).pop() : '');
+    const durStr = curV && curV.meta && curV.meta.duration ? ` · ${curV.meta.duration.toFixed(1)}s` : '';
+    const origLabel = _lv.curPath ? `原视频 · ${origName}${durStr}` : '原视频';
+    const procLabel = showVid
+      ? `预处理结果 · ${_lv.prepOutAsset.asset.name}${_lv.prepOutAsset.provider || ''}`
+      : (showPv ? `单帧效果 (${_lv.prepPreview.t_sec.toFixed(1)}s · ${_lv.prepPreview.meta})` : '预处理结果');
 
-  // 顶部同步播放工具条（仅在双视频均就绪时显示）
-  if (_lv.curPath && showVid) {
-    if (!tools.dataset.syncReady) {
-      tools.dataset.syncReady = '1';
-      tools.innerHTML = `<button class="gbtn" id="prepSyncPlay">${ic('play', 's')}同步播放 / 暂停</button><button class="gbtn" id="prepSyncReset">${ic('redo', 's')}从头同步</button>`;
-      $('#prepSyncPlay', tools).onclick = () => {
-        const ov = $('#prepOrigVid', pane), pv = $('#prepProcVid', pane);
-        if (!ov || !pv) return;
-        if (ov.paused || pv.paused) {
-          try { pv.currentTime = Math.min(ov.currentTime || 0, isFinite(pv.duration) ? pv.duration : ov.currentTime || 0); } catch (_) {}
-          ov.play().catch(() => {});
-          pv.play().catch(() => {});
-        } else {
-          ov.pause(); pv.pause();
-        }
-      };
-      $('#prepSyncReset', tools).onclick = () => {
-        const ov = $('#prepOrigVid', pane), pv = $('#prepProcVid', pane);
-        if (!ov || !pv) return;
-        try { ov.currentTime = 0; pv.currentTime = 0; } catch (_) {}
-        ov.play().catch(() => {});
-        pv.play().catch(() => {});
-      };
+    let html = '';
+    if (canWipe && mode === 'wipe') {
+      if (showVid) {
+        const outP = _lv.prepOutAsset.asset.path;
+        html = `<div class="pane"><div class="wipe" id="lvWipe">
+          <video id="lvWBase" src="${fileUrl(outP)}" loop playsinline muted></video>
+          <video id="lvWTop" src="${fileUrl(_lv.curPath)}" loop playsinline muted style="position:absolute;inset:0;width:100%;height:100%;object-fit:fill;clip-path:inset(0 50% 0 0)"></video>
+          <div class="bar" id="lvWBar" style="left:50%"></div>
+          <span class="wl" style="left:10px">原视频</span><span class="wl" style="right:10px">预处理</span>
+        </div></div>`;
+      } else {
+        const pv = _lv.prepPreview;
+        html = `<div class="pane"><div class="wipe" id="lvWipe">
+          <img id="lvWBase" src="${pv.proc_url}" alt="预处理单帧">
+          <img id="lvWTop" src="${pv.orig_url}" alt="原视频单帧" style="position:absolute;inset:0;width:100%;height:100%;object-fit:fill;clip-path:inset(0 50% 0 0)">
+          <div class="bar" id="lvWBar" style="left:50%"></div>
+          <span class="wl" style="left:10px">原视频</span><span class="wl" style="right:10px">预处理</span>
+        </div></div>`;
+      }
+    } else if (canWipe && mode === 'result') {
+      html = `<div class="pane"><div class="pane-label res"><i></i>${esc(procLabel)}</div>${
+        showVid ? playerHtml(fileUrl(_lv.prepOutAsset.asset.path), 'id="prepProcVid"') : `<img class="media" src="${_lv.prepPreview.proc_url}" alt="单帧预处理效果">`
+      }</div>`;
+    } else {
+      const leftPane = `<div class="pane"><div class="pane-label"><i></i>${esc(origLabel)}</div>${
+        _lv.curPath
+          ? playerHtml(fileUrl(_lv.curPath), 'id="prepOrigVid" muted')
+          : `<div class="ghost"><div class="g-in">${ic('video', 'l')}<b>原视频</b><span>请先在上方选择或上传一段视频</span></div></div>`
+      }</div>`;
+      const rightPane = `<div class="pane"><div class="pane-label res"><i></i>${esc(procLabel)}</div>${
+        showVid
+          ? playerHtml(fileUrl(_lv.prepOutAsset.asset.path), 'id="prepProcVid" muted')
+          : (showPv
+            ? `<img class="media" src="${_lv.prepPreview.proc_url}" alt="单帧预处理效果">`
+            : `<div class="ghost"><div class="g-in">${ic('spark', 'l')}<b>效果会出现在这里</b><span>点「单帧预览」或「开始预处理整段视频」</span></div></div>`)
+      }</div>`;
+      html = leftPane + rightPane;
     }
-  } else {
-    tools.dataset.syncReady = '';
-    tools.innerHTML = '<small>完成后自动存入素材库</small>';
+
+    st.innerHTML = html;
+    st.classList.toggle('duo', $$('.pane', st).length === 2);
+    bindPlayers(st);
+
+    // 绑定拖拽滑块对比
+    const wipe = $('#lvWipe', st);
+    if (wipe) {
+      const base = $('#lvWBase', wipe), top = $('#lvWTop', wipe), bar = $('#lvWBar', wipe);
+      const set = x => { const p = clamp(x, 0, 1) * 100; bar.style.left = p + '%'; top.style.clipPath = `inset(0 ${100 - p}% 0 0)`; };
+      wipe.addEventListener('pointermove', e => { const r = wipe.getBoundingClientRect(); set((e.clientX - r.left) / r.width); });
+      if (base.tagName === 'VIDEO' && top.tagName === 'VIDEO') {
+        base.addEventListener('timeupdate', () => { if (Math.abs(top.currentTime - base.currentTime) > 0.12) top.currentTime = base.currentTime; });
+        base.addEventListener('play', () => top.play().catch(() => {}));
+        base.addEventListener('pause', () => top.pause());
+        wipe.addEventListener('click', () => base.paused ? base.play().catch(() => {}) : base.pause());
+        base.play().catch(() => {});
+      }
+    }
+
+    // 舞台右上角浮层工具（对齐图1：并排 / 对比 / 结果 + 同步播放）
+    let tl = '';
+    if (canWipe) {
+      tl += `<div class="seg-mini">${[['side', 'cols', '并排'], ['wipe', 'wipe', '对比'], ['result', 'single', '结果']].map(([k, i, n]) =>
+        `<button data-lv-view="${k}" class="${mode === k ? 'on' : ''}">${ic(i, 's')}${n}</button>`).join('')}</div>`;
+    }
+    if (_lv.curPath && showVid && mode !== 'result') {
+      tl += `<button class="gbtn" id="prepSyncPlay">${ic('play', 's')}${mode === 'wipe' ? '从头同步' : '同步播放'}</button>`;
+    }
+    stTools.innerHTML = tl;
+    $$('[data-lv-view]', stTools).forEach(b => b.onclick = () => { _lv.prepCmpMode = b.dataset.lvView; renderLvPrepCompare(); });
+    const sp = $('#prepSyncPlay', stTools);
+    if (sp) sp.onclick = () => {
+      const vs = $$('video', st);
+      if (!vs.length) return;
+      vs.forEach(v => { try { v.currentTime = 0; } catch (_) {} });
+      vs.forEach(v => v.play().catch(() => {}));
+    };
+
+    // 卡片头部辅助工具：取当前时间 / 切换单帧预览
+    let htl = '';
+    if (_lv.curPath) htl += `<button class="gbtn" id="prepUseCurT" title="将原视频当前播放时间设为单帧预览时间点">${ic('clock', 's')}取当前时间</button>`;
+    if (hasVid && hasPv) htl += `<button class="gbtn" id="prepToggleCmpView">${showVid ? '查看单帧预览' : '切回对比视频'}</button>`;
+    headTools.innerHTML = htl || '<small>完成后自动存入素材库</small>';
+    const uBtn = $('#prepUseCurT', headTools);
+    if (uBtn) uBtn.onclick = () => {
+      const ov = $('#prepOrigVid', st) || $('#lvWTop', st);
+      if (!ov || ov.tagName !== 'VIDEO') return;
+      _prepCfg.t_sec = +(ov.currentTime || 0).toFixed(1);
+      renderLvPrepOpts();
+      toast(`已将预览时间点设为 ${_prepCfg.t_sec.toFixed(1)}s`, 'info');
+    };
+    const tBtn = $('#prepToggleCmpView', headTools);
+    if (tBtn) tBtn.onclick = () => {
+      _lv.prepView = _lv.prepView === 'video' ? 'preview' : 'video';
+      renderLvPrepCompare();
+    };
   }
 
   // 底部一键设为参考视频操作条
@@ -4524,8 +4894,8 @@ function renderLvCutPane() {
       </div>
       <div class="lv-card">
         <div class="lv-sec-t"><span>原视频试看</span><small>${v ? esc(v.name) : '未选择视频'}</small></div>
-        ${_lv.curPath ? `<video class="cut-player" id="cutVideo" src="${fileUrl(_lv.curPath)}" controls></video>` : '<div class="tc-empty">请先在上方选择或上传一段视频</div>'}
-        <div class="hint" style="margin:0">点击右侧任意镜头卡片可跳转到该镜头起始位置试看。</div>
+        ${_lv.curPath ? `<div class="cut-player-wrap">${playerHtml(fileUrl(_lv.curPath), 'id="cutVideo"')}</div>` : '<div class="tc-empty">请先在上方选择或上传一段视频</div>'}
+        <div class="hint" style="margin:8px 0 0">点击右侧任意镜头卡片可跳转到该镜头起始位置试看。</div>
       </div>
     </div>
     <div>
@@ -4567,6 +4937,7 @@ function renderLvCutPane() {
       </div>
     </div>
   </div>`;
+  bindPlayers(pane);
 
   const paint = n => { if (!n) return; const mn = +n.min || 0, mx = +n.max || 1, val = +n.value || 0; n.style.setProperty('--p', (mx > mn ? clamp((val - mn) / (mx - mn) * 100, 0, 100) : 0) + '%'); };
   const thIn = $('#cutTh', pane), minIn = $('#cutMin', pane);
@@ -4651,7 +5022,7 @@ function renderLvCutJob() {
     outCard.style.display = '';
     $('#cutOutTitle', pane).textContent = `已导出素材（${j.assets.length} 段）`;
     outGrid.innerHTML = j.assets.map((a, i) => `<div class="cut-out-it">
-      <video src="${fileUrl(a.path)}" controls preload="metadata"></video>
+      ${playerHtml(fileUrl(a.path), '')}
       <b title="${esc(a.name)}">${esc(a.name)}</b>
       <div class="cut-out-acts">
         <span class="num" style="font-size:11.5px;color:var(--muted)">${a.meta && a.meta.duration ? a.meta.duration.toFixed(1) + 's' : ''}</span>
@@ -4659,6 +5030,7 @@ function renderLvCutJob() {
         <button class="link" data-cut-use="${i}">设为参考视频</button>
       </div>
     </div>`).join('');
+    bindPlayers(outGrid);
     outGrid.querySelectorAll('[data-cut-use]').forEach(b => b.onclick = () => lvSetRefVideo(j.assets[+b.dataset.cutUse]));
     const batchBtn = $('#cutBatchQueueBtn', pane);
     if (batchBtn) batchBtn.onclick = () => batchQueueCutAssets(j.assets);
@@ -4742,6 +5114,7 @@ function renderTaskCenter() {
             <span class="tc-tag">${esc(TABS[curMatch.tab].short)}</span>
             <b style="font-size:14px">正在生成</b>
             ${lm.barPct != null ? `<span class="tc-tag num">${Math.round(lm.barPct)}%</span>` : ''}
+            ${lm.winTagText ? `<span class="run-win-tag">${esc(lm.winTagText)}</span>` : ''}
             <span class="num" style="font-size:12px;color:var(--muted)">${curMatch.frames ? curMatch.frames + ' 帧' : ''}${curMatch.size ? ' · ' + curMatch.size : ''} · 已用 ${mmss(curMatch.elapsed)}${lm.eta ? ' · ' + esc(lm.eta) : ''}</span>
           </div>
           <p>${esc(curMatch.prompt || '（无提示词）')}</p>
@@ -4751,8 +5124,8 @@ function renderTaskCenter() {
           <button class="xbtn" id="tcCancelCur">取消</button>
         </div>
       </div>
-      <div class="run-bar ${lm.barPct == null ? 'indet' : ''}" style="margin:12px 0 9px"><i style="width:${lm.barPct != null ? lm.barPct : 30}%"></i></div>
-      <div class="run-steps">${lm.stage === '截取视频' || lm.stage === '脸部模糊' ? `<span class="on">${lm.stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === lm.idx ? 'on' : i < lm.idx ? 'done' : ''}">${i < lm.idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>
+      <div class="run-bar ${lm.barPct == null ? 'indet' : ''}" style="margin:12px 0 6px"><i style="width:${lm.barPct != null ? lm.barPct : 30}%"></i></div>${lm.winTrackHtml || ''}
+      <div class="run-steps" style="margin-top:8px">${/^(截取视频|脸部模糊|准备夹心遮罩|拼回原成片|合并原视频|准备拼接遮罩|重绘过渡片段|拼回完整成片)/.test(lm.stage || '') ? `<span class="on">${esc(lm.stage)}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === lm.idx ? 'on' : i < lm.idx ? 'done' : ''}">${i < lm.idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>
     </div>` : (showActive ? '<div class="tc-empty">当前没有正在执行的 H3 任务</div>' : '');
 
   const qHtml = qList.length ? `<div class="tc-list">${qList.map((j, i) => `
@@ -4762,7 +5135,7 @@ function renderTaskCenter() {
         <div class="tc-m1">
           <span class="tc-tag">${esc((TABS[j.tab] && TABS[j.tab].short) || j.tab)}</span>
           <b>排队等待</b>
-          <span>${j.frames ? j.frames + ' 帧' : ''}${j.size ? ' · ' + j.size : ''}${j.steps ? ' · ' + j.steps + ' 步' : ''}</span>
+          <span>${j.frames ? j.frames + ' 帧' : ''}${j.size ? ' · ' + j.size : ''}${j.repair_count > 1 ? ` · 共 ${j.repair_count} 段` : ''}${j.steps ? ` · ${j.steps} 步${j.repair_count > 1 ? '/段' : ''}` : ''}</span>
         </div>
         <p class="tc-p">${esc(j.prompt || '（无提示词）')}</p>
       </div>
@@ -4775,7 +5148,7 @@ function renderTaskCenter() {
 
   const hHtml = hList.length ? `<div class="tc-list">${hList.map(h => {
     const ok = h.status === 'done', fail = h.status === 'failed';
-    const dur = (h.finished_at && h.started_at) ? mmss(h.finished_at - h.started_at) : '';
+    const dur = (h.finished_at && (h.render_started || h.started_at)) ? fmtTook(h.finished_at - (h.render_started || h.started_at)) : '';
     const thumb = h.poster || (h.out && h.tab === 'img' ? h.out : '');
     return `<div class="tc-row">
       <div class="tc-th">${thumb ? `<img src="${fileUrl(thumb)}" alt="">` : ic((TABS[h.tab] && TABS[h.tab].icon) || 'video', 's')}</div>

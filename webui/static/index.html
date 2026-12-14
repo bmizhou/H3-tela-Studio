@@ -13,7 +13,7 @@
     if (embed) document.documentElement.classList.add('embed-canvas');
   })();
 </script>
-<link rel="stylesheet" href="/static/style.css?v=merge3">
+<link rel="stylesheet" href="/static/style.css?v=merge7">
 <script>if (document.documentElement.classList.contains('embed-canvas')) document.write('<link rel="stylesheet" href="/static/embed-canvas.css">');</script>
 </head>
 <body>
@@ -25,7 +25,6 @@
   <header class="top" id="hero">
     <div class="avatar" title="小肥猴 H3-tela Studio"><img src="/static/brand/xiaofeihou-logo-light.png" alt=""><span class="ver num" id="appVer"></span></div>
     <nav class="tabs" id="tabs"></nav>
-    <button class="prep-nav" id="bPrep" title="视频预处理工作台（脸部模糊 / 关键点 / 分割蒙版 / 姿态骨架）"></button>
     <span class="grow"></span>
     <div class="status" id="status" title="点击查看 tela 控制">
       <i class="dot" id="sDot"></i><span class="txt" id="sTxt">正在连接…</span>
@@ -54,6 +53,7 @@
       <div class="acts hidden" id="resbar"></div>
       <div class="res-meta hidden num" id="resMeta"></div>
       <div class="run hidden" id="run"></div>
+      <div class="run-mini hidden" id="runMini"></div>
     </div>
     <div class="split sh" id="spP" title="拖动调整提示词框高度，双击恢复"></div>
     <div class="composer" id="composer">
@@ -76,6 +76,8 @@
     <div class="film" id="film"></div>
     <button class="link" id="bOut" title="打开输出文件夹"></button>
   </aside>
+  <section class="page-view hidden" id="viewLongvid" aria-label="长视频处理"></section>
+  <section class="page-view hidden" id="viewTasks" aria-label="任务中心"></section>
 </div>
 
 <!-- 参数浮层 -->
@@ -91,7 +93,7 @@
 </aside>
 <div class="toasts" id="toasts"></div>
 <input type="file" id="picker" hidden>
-<script src="/static/app.js?v=merge13"></script>
+<script src="/static/app.js?v=merge18"></script>
 <script src="/static/agent.js?v=merge13"></script>
 </body>
 </html>

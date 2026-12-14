@@ -2447,11 +2447,11 @@ function renderStatus() {
     if (g.temp != null) { parts.push(stat('', g.temp + '°', g.temp, 'c5 tmp')); tips.push(`显卡温度 ${g.temp}°C`); }
     if (parts.length) { $('#sVram').innerHTML = `<span class="sys">${parts.join('')}</span>`; $('#sVram').title = tips.join(' · '); }
   }
-  // 进度浮层
-  const run = $('#run');
+  // 进度浮层（支持最小化为底部胶囊）
+  const run = $('#run'), runMini = $('#runMini');
   document.body.classList.toggle('busy', !!cur);
+  let liveMeta = null;
   if (cur) {
-    run.classList.remove('hidden');
     const est = cur.stage === '加载模型' || cur.stage === '截取视频' || cur.stage === '脸部模糊' ? null : estimate(cur);
     const hasRealPct = typeof cur.progress === 'number';
     let stage = cur.stage, pct = hasRealPct ? clamp(cur.progress, 0, 100) : null, eta = '';
@@ -2481,8 +2481,6 @@ function renderStatus() {
     }
     if (WN && (cur.stage === '采样' || cur.stage === '编码')) stage = '采样';      // context_window 一出来就是在采样了
     const idx = STEPS.indexOf(stage);
-    // 分窗口时进度条按 tela 日志里真实跑完的步数走（两行日志之间按上一步的耗时平滑地走，不会超过下一步）
-    //   seq：一个窗口跑完再跑下一个；joint：所有窗口一起算。都是一条线，跑法写在「采样」后面
     let fills = null;
     if (WN) {
       const n = WN.n, S = Math.max(1, WN.steps || 1), joint = WN.phase === 'joint';
@@ -2496,13 +2494,29 @@ function renderStatus() {
     const pvOk = !!(cur.has_preview && cur.preview_seq > 0);
     const pvSrc = pvOk ? livePreviewUrl(cur) : '';
     const barPct = fills != null ? Math.max(2, fills * 100) : pct;
-    run.innerHTML = `<div class="run-top">${pvOk ? `<button class="run-pv" id="runPvBtn" title="点击主界面切到实时预览"><img src="${pvSrc}" alt=""></button>` : ''}<span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span>${barPct != null ? `<span class="pct num">${Math.round(barPct)}%</span>` : ''}<span class="grow"></span>
-      <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${(STATUS.queue || []).length ? `<button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${(STATUS.queue || []).length + 1}</button>` : ''}</div>
-      <div class="run-bar ${barPct == null ? 'indet' : ''}"><i style="width:${barPct != null ? barPct : 30}%"></i></div>
-      <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '采样' && WN && WN.phase ? `<small class="run-win">${WN.phase === 'joint' ? `${WN.n} 个窗口一起算 · 第 ${WN.s}/${WN.steps} 步` : `窗口 ${WN.w}/${WN.n} · 第 ${WN.s}/${WN.steps} 步`}</small>` : ''}</span>`).join('<em></em>')}</div>`;
-    $('#runX').onclick = () => cancelJob(cur.id);
-    if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
-    if ($('#runPvBtn')) $('#runPvBtn').onclick = () => { if (cur.tab !== tab) switchTab(cur.tab); sel[cur.tab] = '-'; save(); renderStage(); renderDock(true); };
+    const qLen = (STATUS.queue || []).length;
+    liveMeta = { stage, idx, WN, eta, pvOk, pvSrc, barPct, qLen };
+    if (_runMin) {
+      run.classList.add('hidden');
+      if (runMini) {
+        runMini.classList.remove('hidden');
+        runMini.innerHTML = `<i class="rm-dot"></i><span class="rm-txt">${esc(TABS[cur.tab].short)}</span>${barPct != null ? `<span class="rm-pct num">${Math.round(barPct)}%</span>` : ''}<span class="rm-q num">${mmss(cur.elapsed)}${qLen ? ` · +${qLen} 排队` : ''}</span><button class="rm-btn" id="rmExp" title="展开进度条">展开</button><button class="rm-btn pri" id="rmTasks" title="打开任务中心">任务中心</button>`;
+        $('#rmExp', runMini).onclick = () => { _runMin = false; renderStatus(); };
+        $('#rmTasks', runMini).onclick = () => switchPage('tasks');
+      }
+    } else {
+      run.classList.remove('hidden');
+      if (runMini) runMini.classList.add('hidden');
+      run.innerHTML = `<div class="run-top">${pvOk ? `<button class="run-pv" id="runPvBtn" title="点击主界面切到实时预览"><img src="${pvSrc}" alt=""></button>` : ''}<span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span>${barPct != null ? `<span class="pct num">${Math.round(barPct)}%</span>` : ''}<span class="grow"></span>
+        <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="minbtn" id="runMinBtn" title="最小化进度条">${ic('minus', 's')}</button><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${qLen ? `<button class="xbtn" id="runToTasks" title="打开任务中心管理排队任务">队列 ${qLen}</button><button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${qLen + 1}</button>` : ''}</div>
+        <div class="run-bar ${barPct == null ? 'indet' : ''}"><i style="width:${barPct != null ? barPct : 30}%"></i></div>
+        <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '采样' && WN && WN.phase ? `<small class="run-win">${WN.phase === 'joint' ? `${WN.n} 个窗口一起算 · 第 ${WN.s}/${WN.steps} 步` : `窗口 ${WN.w}/${WN.n} · 第 ${WN.s}/${WN.steps} 步`}</small>` : ''}</span>`).join('<em></em>')}</div>`;
+      $('#runX').onclick = () => cancelJob(cur.id);
+      $('#runMinBtn').onclick = e => { e.stopPropagation(); _runMin = true; renderStatus(); };
+      if ($('#runToTasks')) $('#runToTasks').onclick = () => switchPage('tasks');
+      if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
+      if ($('#runPvBtn')) $('#runPvBtn').onclick = () => { if (cur.tab !== tab) switchTab(cur.tab); sel[cur.tab] = '-'; save(); renderStage(); renderDock(true); };
+    }
     const pvKey = pvOk ? `${cur.id}:${cur.preview_seq}:${Math.round(pct || 0)}` : '';
     if (pvOk && pvKey !== lastPvKey) {
       lastPvKey = pvKey;
@@ -2514,7 +2528,14 @@ function renderStatus() {
         } else if (!selItem()) renderStage();
       }
     }
-  } else { run.classList.add('hidden'); lastPvKey = ''; }
+  } else {
+    run.classList.add('hidden');
+    if (runMini) runMini.classList.add('hidden');
+    lastPvKey = '';
+  }
+  _lastLiveMeta = liveMeta;
+  updateNavBadges();
+  if (page === 'tasks') renderTaskCenter();
 
   const curId = cur ? cur.id : null;
   if (curId !== lastCur) {
@@ -2522,6 +2543,7 @@ function renderStatus() {
     loadResumes();
     loadHist().then(() => {
       const h = fin && hItem(fin);
+      if (page === 'tasks') renderTaskCenter();
       if (!h) return;
       if (h.status === 'done') {
         sel[h.tab] = h.id; save();
@@ -3112,11 +3134,122 @@ async function openCacheClean() {
   document.body.appendChild(el); sync();
 }
 
-// ================================================================== 标签与整体
+// ================================================================== 标签与整体（三入口导航：创作四合一下拉 / 长视频处理二合一下拉 / H3 任务中心）
+let page = 'create';
+let _runMin = false;
+let _lastLiveMeta = null;
+let _lvBgBusy = false;
+let _navMenuKind = '';
+
+const LV_MODES = [
+  { id: 'prep', label: '人物模糊预处理', tag: 'Face Blur · Pose', icon: 'spark' },
+  { id: 'cuts', label: '视频切镜预处理', tag: 'Auto Scene Cut', icon: 'scissors' },
+];
+const _lv = {
+  mode: 'prep',          // 'prep' 人物模糊预处理 | 'cuts' 视频切镜预处理
+  videos: [],
+  curPath: '',
+  stData: { models: {}, modes: {}, job: null, download: null },
+  lastPrepDoneId: '',
+  prepPreview: null,
+  prepOutAsset: null,
+  prepView: 'video',
+  cutThreshold: 0.30,
+  cutMinDur: 1.0,
+  cutDuration: 0,
+  cutSegs: [],           // [{ idx, start, end, dur, on }]
+  cutActiveIdx: -1,
+  cutJob: null,
+  lastCutDoneId: '',
+  mounted: false,
+};
+
+function closeNavMenu() {
+  $('#navMenu')?.remove();
+  $('#navCreateWrap')?.classList.remove('dd-open');
+  $('#navLongvidWrap')?.classList.remove('dd-open');
+  _navMenuKind = '';
+}
+function openNavMenu(kind = 'create') {
+  const wasSame = $('#navMenu') && _navMenuKind === kind;
+  closeNavMenu();
+  if (wasSame) return;
+  const wrap = kind === 'longvid' ? $('#navLongvidWrap') : $('#navCreateWrap');
+  if (!wrap) return;
+  _navMenuKind = kind;
+  wrap.classList.add('dd-open');
+  const r = wrap.getBoundingClientRect();
+  const m = document.createElement('div');
+  m.className = 'nav-menu'; m.id = 'navMenu';
+  m.style.left = Math.max(12, Math.min(innerWidth - 268, r.left)) + 'px';
+  m.style.top = (r.bottom + 8) + 'px';
+  if (kind === 'longvid') {
+    m.innerHTML = LV_MODES.map(it => {
+      const on = page === 'longvid' && _lv.mode === it.id;
+      return `<button class="${on ? 'on' : ''}" data-pick-lv="${it.id}">
+        <span class="nm-ic">${ic(it.icon)}</span>
+        <span class="nm-t"><b>${esc(it.label)}</b><span>${esc(it.tag)}</span></span>
+      </button>`;
+    }).join('');
+    document.body.appendChild(m);
+    m.querySelectorAll('[data-pick-lv]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      closeNavMenu();
+      _lv.mode = b.dataset.pickLv;
+      switchPage('longvid');
+    });
+  } else {
+    m.innerHTML = TAB_IDS.map((k, i) => {
+      const T = TABS[k], h = HERO[k] || {};
+      const on = k === tab && page === 'create';
+      return `<button class="${on ? 'on' : ''}" data-pick-tab="${k}">
+        <span class="nm-ic">${ic(T.icon)}</span>
+        <span class="nm-t"><b>${esc(T.label || T.short)}</b><span>${esc(h.tag || T.name)}</span></span>
+        <span class="nm-k">Alt ${i + 1}</span>
+      </button>`;
+    }).join('');
+    document.body.appendChild(m);
+    m.querySelectorAll('[data-pick-tab]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      closeNavMenu();
+      switchTab(b.dataset.pickTab);
+    });
+  }
+}
+function updateNavBadges() {
+  const b = $('#navTaskBadge');
+  if (b) {
+    const n = (STATUS.current ? 1 : 0) + (STATUS.queue || []).length;
+    b.textContent = String(n);
+    b.classList.toggle('hidden', n === 0);
+  }
+  const d = $('#navLvDot');
+  if (d) d.classList.toggle('hidden', !_lvBgBusy);
+}
 function renderTabs() {
-  $('#tabs').innerHTML = TAB_IDS.map((k, i) => `<button class="tab ${k === tab ? 'active' : ''}" data-tab="${k}" title="${TABS[k].name} · Alt ${i + 1}">${ic(TABS[k].icon)}<span>${TABS[k].label || TABS[k].short}</span></button>`).join('');
+  const curT = TABS[tab] || TABS.ref;
+  const curLv = LV_MODES.find(x => x.id === _lv.mode) || LV_MODES[0];
+  $('#tabs').innerHTML = `
+    <span class="tab-dd ${page === 'create' ? 'active' : ''}" id="navCreateWrap">
+      <button class="tab tab-main" id="navCreate" title="点击进入当前创作模式">
+        ${ic(curT.icon)}<span>${esc(curT.label || curT.short)}</span>
+      </button><button class="tab-caret" id="navCreateCaret" title="展开切换创作模式" aria-label="展开切换创作模式">${ic('chevD', 'chev')}</button>
+    </span>
+    <span class="tab-dd ${page === 'longvid' ? 'active' : ''}" id="navLongvidWrap">
+      <button class="tab tab-main" id="navLongvid" title="点击进入当前长视频预处理页面">
+        ${ic(curLv.icon)}<span>${esc(curLv.label)}</span><i class="nav-dot hidden" id="navLvDot"></i>
+      </button><button class="tab-caret" id="navLongvidCaret" title="展开切换长视频预处理模式" aria-label="展开切换长视频预处理模式">${ic('chevD', 'chev')}</button>
+    </span>
+    <button class="tab ${page === 'tasks' ? 'active' : ''}" id="navTasks" title="H3 生成任务队列与进度管理">
+      ${ic('clock')}<span>任务中心</span><span class="nav-badge hidden" id="navTaskBadge">0</span>
+    </button>`;
+  $('#navCreate').onclick = () => { closeNavMenu(); if (page !== 'create') switchPage('create'); };
+  $('#navCreateCaret').onclick = e => { e.stopPropagation(); openNavMenu('create'); };
+  $('#navLongvid').onclick = () => { closeNavMenu(); if (page !== 'longvid') switchPage('longvid'); };
+  $('#navLongvidCaret').onclick = e => { e.stopPropagation(); openNavMenu('longvid'); };
+  $('#navTasks').onclick = () => { closeNavMenu(); switchPage('tasks'); };
+  updateNavBadges();
   moveInd();
-  $$('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 }
 function moveInd() { const a = $('.tab.active'), ind = $('#tabInd'); if (a && ind) { ind.style.left = a.offsetLeft + 'px'; ind.style.width = a.offsetWidth + 'px'; } }
 // 每页顶部的横幅：封面图、标题、说明、要点
@@ -3133,11 +3266,28 @@ function renderHero() {
   $('#mega').textContent = h.tag;
 }
 function renderAll() { renderHero(); renderAssets(); renderComposer(); renderInspector(); renderStage(); renderDock(true); }
+function switchPage(p) {
+  page = p;
+  const app = $('.app');
+  if (app) app.dataset.page = p;
+  $('#viewLongvid')?.classList.toggle('hidden', p !== 'longvid');
+  $('#viewTasks')?.classList.toggle('hidden', p !== 'tasks');
+  closePop(); closeSheet(); closeNavMenu();
+  renderTabs();
+  if (p === 'longvid') openLongvidPage();
+  else if (p === 'tasks') renderTaskCenter(true);
+}
 function switchTab(t) {
   tab = t; localStorage.setItem('h3tela_tab', t);
-  $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t)); moveInd();
+  page = 'create';
+  const app = $('.app');
+  if (app) app.dataset.page = 'create';
+  $('#viewLongvid')?.classList.add('hidden');
+  $('#viewTasks')?.classList.add('hidden');
   if (!sel[t]) { const h = HIST.find(x => x.tab === t && x.status === 'done'); if (h) sel[t] = h.id; }
-  closePop(); closeSheet(); renderAll();
+  closePop(); closeSheet(); closeNavMenu();
+  renderTabs();
+  renderAll();
 }
 // 嵌在画布里：画布切深浅色时发 {type:'studio-theme', theme}
 addEventListener('message', e => {
@@ -3150,31 +3300,33 @@ function renderThemeBtn() { $('#bTheme').innerHTML = ic(document.documentElement
 
 async function init() {
   loadState();
-  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bPrep').innerHTML = ic('spark', 's') + '视频预处理'; $('#bFree').innerHTML = ic('zap'); $('#bFree').onclick = e => { e.stopPropagation(); freeMenu(); }; $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
+  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bFree').innerHTML = ic('zap'); $('#bFree').onclick = e => { e.stopPropagation(); freeMenu(); }; $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
   $('#bLib2').innerHTML = ic('layers', 's') + '素材库'; $('#bOut').innerHTML = ic('folder', 's') + '输出'; $('#bReset').innerHTML = ic('redo', 's') + '重置';
   $('#dwClose').innerHTML = ic('x');
   renderTabs();
   try { [CFG, SETTINGS] = await Promise.all([api('/api/config'), api('/api/settings').then(r => { APP_VER = vs(r.version || ''); return r.settings; }), refreshRefmods(true)]); } catch (e) { toast('读取模型列表失败', 'err'); }
   bindAssets(); bindComposer(); bindInspector(); bindDock();
   $('#bLib').onclick = () => openLib(); $('#bLib2').onclick = () => openLib();
-  $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings; $('#bPrep').onclick = openPreprocessModal;
+  $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings;
   $('#status').onclick = statusMenu;
   $('#bOut').onclick = () => api('/api/open_dir', { dir: 'outputs' });
   $('#bReset').onclick = () => { if (sheetKey === 'model') return refreshModels(); const s = S(), d = DEF(tab); ST[tab] = Object.assign(d, { assets: s.assets, prompt: s.prompt, neg: s.neg, showNeg: s.showNeg }); save(); renderInspector(); renderComposerBar(); toast('本页参数已恢复默认', 'info'); };
   $('#bTheme').onclick = () => { const d = document.documentElement.classList.toggle('theme-dark'); localStorage.setItem('h3tela_theme', d ? 'dark' : 'light'); renderThemeBtn(); };
   $('#scrim').onclick = closeDrawer; $('#dwClose').onclick = closeDrawer;
+  document.addEventListener('click', e => { if ($('#navMenu') && !e.target.closest('#navMenu') && !e.target.closest('#navCreateWrap') && !e.target.closest('#navLongvidWrap')) closeNavMenu(); });
   document.addEventListener('keydown', e => {
-    if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); submit(); }
+    if (e.ctrlKey && e.key === 'Enter' && page === 'create') { e.preventDefault(); submit(); }
     if (e.altKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); switchTab(TAB_IDS[+e.key - 1]); }
-    if (e.key === 'Escape') { closeSheet(); closePop(); $('#menu')?.remove(); $('.lightbox')?.remove(); closeDrawer(); }
+    if (e.key === 'Escape') { closeNavMenu(); closeSheet(); closePop(); $('#menu')?.remove(); $('.lightbox')?.remove(); closeDrawer(); }
   });
-  addEventListener('resize', () => { moveInd(); if (sheetKey) placeSheet(); });
+  addEventListener('resize', () => { closeNavMenu(); moveInd(); if (sheetKey) placeSheet(); });
   document.fonts && document.fonts.ready.then(moveInd);
   await loadHist();
   await loadResumes();
   switchTab(tab);
   updBoot();
   poll(); setInterval(poll, 1000);
+  pollLvBg(); setInterval(pollLvBg, 2500);
   renderVer();
 }
 
@@ -3917,272 +4069,779 @@ function openRatioSrcPicker() {
   });
 }
 
+// ================================================================== 长视频处理主页（双模式：人物模糊预处理 / 视频自动切镜，独立于 H3 任务中心）
 let _prepCfg = {
   mode: 'face_blur_landmarks', blur_level: '3', blur_hair: true, mask_alpha: 0.78,
   draw_brow_line: true, draw_face_dots: true, draw_hands: true, device: 'auto', start: '', end: '', t_sec: 0,
 };
-async function openPreprocessModal() {
-  const el = document.createElement('div');
-  el.className = 'ask';
-  el.innerHTML = `<div class="ask-box prep-modal" role="dialog" aria-modal="true">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
-      <h3 style="margin:0">视频预处理工作台</h3>
-      <button class="ibtn" data-px="1" title="关闭">${ic('x')}</button>
-    </div>
-    <div class="prep-top">
-      <select class="prep-src" id="prepSrc"></select>
-      <button class="gbtn" id="prepUp">${ic('upload', 's')}上传本地视频</button>
-      <input type="file" id="prepFile" accept="video/*" hidden>
-    </div>
-    <div class="prep-models" id="prepModels">正在检查预处理模型…</div>
-    <div class="prep-modes" id="prepModes"></div>
-    <div class="prep-opts" id="prepOpts"></div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <button class="gbtn" id="prepPvBtn">${ic('image', 's')}单帧预览</button>
-      <button class="gbtn ask-ok" id="prepRunBtn">${ic('spark', 's')}开始预处理整段视频</button>
-      <button class="gbtn hidden" id="prepCanBtn">取消</button>
-      <span class="hint" id="prepHint" style="margin:0">提示词里不要写“蒙版/骨架/模糊”，正常描述目标人物即可。</span>
-    </div>
-    <div id="prepProg"></div>
-    <div id="prepOut"></div>
-  </div>`;
-  document.body.appendChild(el);
+// _lv 状态对象已在顶栏导航段提前初始化
 
-  let closed = false, pollT = null, videos = [], curPath = '';
-  const g0 = guideOf('ref'); if (g0 && g0.path) curPath = g0.path;
-  const close = () => { closed = true; clearInterval(pollT); el.remove(); };
-  el.onclick = e => { if (e.target === el || e.target.closest('[data-px]')) close(); };
+function openPreprocessModal() { switchPage('longvid'); }
 
-  let stData = { models: {}, modes: {}, job: null, download: null };
-  const loadSources = async (pickPath) => {
-    const r = await api('/api/inputs').catch(() => ({ items: [] }));
-    videos = (r.items || []).filter(x => x.kind === 'video');
-    if (pickPath) curPath = pickPath;
-    if (!curPath || !videos.some(v => v.path === curPath)) curPath = videos[0] ? videos[0].path : '';
-    const sel = $('#prepSrc', el);
-    sel.innerHTML = videos.length
-      ? videos.map(v => `<option value="${esc(v.path)}" ${v.path === curPath ? 'selected' : ''}>${esc(v.name)}${v.meta && v.meta.duration ? ` (${v.meta.duration.toFixed(1)}s)` : ''}</option>`).join('')
+async function pollLvBg() {
+  try {
+    const [pr, cr] = await Promise.all([
+      api('/api/preprocess/status').catch(() => null),
+      api('/api/cuts/split_status').catch(() => null),
+    ]);
+    const pRun = !!(pr && pr.ok && ((pr.job && pr.job.state === 'running') || (pr.download && pr.download.state === 'running')));
+    const cRun = !!(cr && cr.ok && cr.job && cr.job.state === 'running');
+    _lvBgBusy = pRun || cRun;
+    updateNavBadges();
+    if (pr && pr.ok) _lv.stData = pr;
+    if (cr && cr.ok) _lv.cutJob = cr.job;
+    if (page === 'longvid' && _lv.mounted) {
+      if (_lv.mode === 'prep' && pr && pr.ok) { renderLvPrepModels(); renderLvPrepModes(); renderLvPrepJob(); }
+      if (_lv.mode === 'cuts' && cr && cr.ok) { renderLvCutJob(); }
+    }
+  } catch (_) {}
+}
+
+async function lvLoadSources(pickPath) {
+  const r = await api('/api/inputs').catch(() => ({ items: [] }));
+  _lv.videos = (r.items || []).filter(x => x.kind === 'video');
+  if (pickPath) _lv.curPath = pickPath;
+  if (!_lv.curPath) {
+    const g0 = guideOf('ref');
+    if (g0 && g0.path) _lv.curPath = g0.path;
+  }
+  if (!_lv.curPath || !_lv.videos.some(v => v.path === _lv.curPath)) {
+    _lv.curPath = _lv.videos[0] ? _lv.videos[0].path : '';
+  }
+  const sel = $('#lvSrc');
+  if (sel) {
+    sel.innerHTML = _lv.videos.length
+      ? _lv.videos.map(v => `<option value="${esc(v.path)}" ${v.path === _lv.curPath ? 'selected' : ''}>${esc(v.name)}${v.meta && v.meta.duration ? ` (${v.meta.duration.toFixed(1)}s)` : ''}</option>`).join('')
       : '<option value="">素材库暂无视频，请点击右侧上传</option>';
-    sel.onchange = () => { curPath = sel.value; _prepCfg.t_sec = 0; renderOpts(); };
-  };
+  }
+}
 
-  const renderModels = () => {
-    const ms = stData.models || {}, dl = stData.download, dev = stData.device || {};
-    const miss = Object.values(ms).filter(m => !m.exists && m.can_download);
-    const cudaBadge = dev.cuda_available
-      ? `<span class="prep-badge ok">⚡ CUDA 加速可用</span>`
-      : `<span class="prep-badge">CPU 模式</span>`;
-    const badges = cudaBadge + Object.values(ms).map(m =>
-      `<span class="prep-badge ${m.exists ? 'ok' : 'miss'}">${m.exists ? '✓' : '!'} ${esc(m.name)} (${m.size_mb} MB)</span>`
-    ).join('');
-    let dlHtml = '';
-    if (dl && dl.state === 'running') {
-      const pct = dl.total ? Math.round(dl.got * 100 / dl.total) : 0;
-      dlHtml = `<span style="margin-left:auto;color:var(--accent)">正在下载 ${esc(dl.model || dl.key)} ${pct ? pct + '%' : ''}…</span>`;
-    } else if (dl && dl.state === 'error') {
-      dlHtml = `<span style="margin-left:auto;color:var(--warn)">下载失败：${esc(dl.error || '未知错误')}</span><button class="gbtn ask-ok" id="prepDlBtn" style="height:26px;padding:0 10px;font-size:12px">重试下载</button>`;
-    } else if (miss.length) {
-      dlHtml = `<button class="gbtn ask-ok" id="prepDlBtn" style="height:26px;padding:0 10px;margin-left:auto;font-size:12px">一键下载缺失模型</button>`;
-    }
-    $('#prepModels', el).innerHTML = badges + dlHtml;
-    const dlBtn = $('#prepDlBtn', el);
-    if (dlBtn) dlBtn.onclick = async () => {
-      const r = await api('/api/preprocess/download', { key: 'all' }).catch(e => ({ ok: false, error: e.message }));
-      if (!r.ok) return toast(r.error || '启动下载失败', 'err');
-      toast('开始后台下载预处理模型…', 'info');
-      refreshStatus();
-    };
-  };
+function lvSetRefVideo(asset) {
+  ST.ref.assets.video = [{ ...asset }];
+  save();
+  switchTab('ref');
+  toast(`已设为「人物替换」参考视频：${asset.name}`, 'ok');
+}
 
-  const renderModes = () => {
-    const readyMap = stData.modes || {};
-    $('#prepModes', el).innerHTML = PREP_MODES.map(m => {
-      const ok = readyMap[m.id];
-      return `<button class="prep-mcard ${_prepCfg.mode === m.id ? 'on' : ''}" data-pm="${m.id}">
-        <b><span>${esc(m.name)}</span><span class="prep-badge ${ok ? 'ok' : 'miss'}" style="font-weight:500;font-size:11px">${ok ? '可用' : '缺模型'}</span></b>
-        <small>${esc(m.desc)}</small></button>`;
-    }).join('');
-    el.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => { _prepCfg.mode = b.dataset.pm; renderModes(); renderOpts(); });
-  };
-
-  const renderOpts = () => {
-    const m = _prepCfg.mode, v = videos.find(x => x.path === curPath), dur = (v && v.meta && v.meta.duration) ? v.meta.duration : 15;
-    let html = '';
-    if (m === 'face_blur' || m === 'face_blur_landmarks') {
-      html += `<div class="prep-opt"><label>模糊强度（越大越糊）</label><select id="poBlur">
-        <option value="auto" ${_prepCfg.blur_level === 'auto' ? 'selected' : ''}>自动</option>
-        ${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${String(_prepCfg.blur_level) === String(n) ? 'selected' : ''}>${n} 档</option>`).join('')}
-      </select></div>`;
-    }
-    if (m === 'face_blur_landmarks') {
-      html += `<label class="prep-chk"><input type="checkbox" id="poHair" ${_prepCfg.blur_hair ? 'checked' : ''}>同时模糊头发</label>
-        <label class="prep-chk"><input type="checkbox" id="poBrow" ${_prepCfg.draw_brow_line ? 'checked' : ''}>画紫色眉眼折线</label>
-        <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>画眼/嘴关键点</label>`;
-    }
-    if (m === 'seg_pose') {
-      html += `<div class="prep-opt"><label>蒙版不透明度 <span class="num">${Math.round(_prepCfg.mask_alpha * 100)}%</span></label>
-        <input type="range" id="poAlpha" min="0.3" max="1" step="0.05" value="${_prepCfg.mask_alpha}"></div>`;
-    }
-    if (m === 'seg_pose' || m === 'pose_only') {
-      html += `<label class="prep-chk"><input type="checkbox" id="poHands" ${_prepCfg.draw_hands ? 'checked' : ''}>绘制手部骨架</label>
-        <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>绘制面部/嘴唇点</label>`;
-    }
-    html += `<div class="prep-opt"><label>运行设备</label><select id="poDev">
-        <option value="auto" ${_prepCfg.device !== 'cpu' ? 'selected' : ''}>CUDA GPU 优先（自动回退 CPU）</option>
-        <option value="cpu" ${_prepCfg.device === 'cpu' ? 'selected' : ''}>仅 CPU（零显存）</option>
-      </select></div>
-      <div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
-        <input type="range" id="poTime" min="0" max="${Math.max(0.5, dur - 0.1).toFixed(1)}" step="0.1" value="${Math.min(dur, +_prepCfg.t_sec || 0)}"></div>
-      <div class="prep-opt"><label>截取起始 (秒，可留空)</label><input type="number" id="poStart" min="0" step="0.1" value="${esc(_prepCfg.start)}" placeholder="0"></div>
-      <div class="prep-opt"><label>截取结束 (秒，可留空)</label><input type="number" id="poEnd" min="0" step="0.1" value="${esc(_prepCfg.end)}" placeholder="整段"></div>`;
-    $('#prepOpts', el).innerHTML = html;
-    const paint = n => {
-      if (!n) return;
-      const mn = +n.min || 0, mx = +n.max || 1, v = +n.value || 0;
-      n.style.setProperty('--p', (mx > mn ? Math.max(0, Math.min(100, (v - mn) / (mx - mn) * 100)) : 0) + '%');
-    };
-    paint($('#poAlpha', el));
-    paint($('#poTime', el));
-    const bind = (id, fn) => { const n = $(id, el); if (n) n.onchange = n.oninput = () => { paint(n); fn(n); }; };
-    bind('#poBlur', n => { _prepCfg.blur_level = n.value; });
-    bind('#poDev', n => { _prepCfg.device = n.value; });
-    bind('#poHair', n => { _prepCfg.blur_hair = n.checked; });
-    bind('#poBrow', n => { _prepCfg.draw_brow_line = n.checked; });
-    bind('#poDots', n => { _prepCfg.draw_face_dots = n.checked; });
-    bind('#poHands', n => { _prepCfg.draw_hands = n.checked; });
-    bind('#poAlpha', n => { _prepCfg.mask_alpha = +n.value; n.previousElementSibling.querySelector('.num').textContent = Math.round(_prepCfg.mask_alpha * 100) + '%'; });
-    bind('#poTime', n => { _prepCfg.t_sec = +n.value; n.previousElementSibling.querySelector('.num').textContent = _prepCfg.t_sec.toFixed(1) + 's'; });
-    bind('#poStart', n => { _prepCfg.start = n.value; });
-    bind('#poEnd', n => { _prepCfg.end = n.value; });
-  };
-
-  let lastDoneJobId = '';
-  const renderJob = () => {
-    const j = stData.job, running = j && j.state === 'running';
-    $('#prepRunBtn', el).disabled = !!running;
-    $('#prepCanBtn', el).classList.toggle('hidden', !running);
-    if (!j || !j.id) { $('#prepProg', el).innerHTML = ''; return; }
-    const hasPct = j.total > 0 && j.done > 0;
-    const pct = hasPct ? Math.min(100, Math.round(j.done * 100 / j.total)) : (running ? 38 : 100);
-    $('#prepProg', el).innerHTML = `<div class="prep-prog">
-      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px">
-        <b>${running ? '<i class="prep-spin"></i>正在预处理…' : (j.state === 'done' ? '预处理完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '预处理失败'))}</b>
-        <span class="num">${esc(j.message || '')}</span>
+async function openLongvidPage() {
+  const root = $('#viewLongvid');
+  if (!root) return;
+  if (!_lv.mounted) {
+    _lv.mounted = true;
+    root.innerHTML = `
+      <div class="pv-head">
+        <h2 class="pv-title" id="lvHeadTitle">人物模糊预处理</h2>
+        <span class="grow"></span>
       </div>
-      <div class="prep-bar ${running && !hasPct ? 'indet' : ''}"><i style="width:${pct}%"></i></div>
-    </div>`;
-    if (j.state === 'done' && j.asset && j.id !== lastDoneJobId) {
-      lastDoneJobId = j.id;
-      loadSources(j.asset.path);
-      const stProv = (j.stats && j.stats.provider) ? (j.stats.provider === 'CUDAExecutionProvider' ? ' · CUDA GPU' : ' · CPU') : '';
-      $('#prepOut', el).innerHTML = `<div class="prep-pv">
-        <div class="prep-pv-box" style="grid-column:1 / -1">
-          <span>输出成片 · ${esc(j.asset.name)}${stProv}</span>
-          <video src="${fileUrl(j.asset.path)}" controls autoplay loop></video>
-          <div style="display:flex;gap:8px;padding:8px 10px;align-items:center">
-            <button class="gbtn ask-ok" id="prepUseRef" style="height:30px;padding:0 12px;font-size:12px">一键设为人物替换参考视频</button>
-            <span class="hint" style="margin:0">提示词里直接描述目标人物与动作，不要写“模糊/骨架/蒙版”。</span>
-          </div>
+      <div class="pv-body">
+        <div class="prep-top" style="margin-bottom:14px">
+          <select class="prep-src" id="lvSrc"></select>
+          <button class="gbtn" id="lvUp">${ic('upload', 's')}上传本地视频</button>
+          <input type="file" id="lvFile" accept="video/*" hidden>
         </div>
+        <div id="lvPanePrep"></div>
+        <div id="lvPaneCuts" class="hidden"></div>
       </div>`;
-      const useBtn = $('#prepUseRef', el);
-      if (useBtn) useBtn.onclick = () => {
-        ST.ref.assets.video = [{ ...j.asset }];
-        if (tab !== 'ref') switchTab('ref'); else { renderAssets(); renderComposerBar(); }
-        save();
-        toast('已设为「人物替换」参考视频 <Video 1>', 'ok');
-        close();
+    $('#lvSrc', root).onchange = e => {
+      _lv.curPath = e.target.value;
+      _prepCfg.t_sec = 0;
+      _lv.prepPreview = null;
+      _lv.prepOutAsset = null;
+      _lv.prepView = 'video';
+      _lv.cutSegs = [];
+      _lv.cutActiveIdx = -1;
+      if (_lv.mode === 'prep') { renderLvPrepOpts(); renderLvPrepCompare(); }
+      else renderLvCutPane();
+    };
+    $('#lvUp', root).onclick = () => $('#lvFile', root).click();
+    $('#lvFile', root).onchange = async e => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (!f) return;
+      toast('正在上传视频到素材库…', 'info');
+      try {
+        const up = await fetch('/api/upload', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f }).then(x => x.json());
+        if (!up.ok) return toast(up.error || '上传失败', 'err');
+        await lvLoadSources(up.path);
+        _lv.prepPreview = null;
+        _lv.prepOutAsset = null;
+        _lv.prepView = 'video';
+        _lv.cutSegs = [];
+        if (_lv.mode === 'prep') { renderLvPrepOpts(); renderLvPrepCompare(); } else renderLvCutPane();
+        toast('已上传并选中：' + up.name, 'ok');
+      } catch (err) { toast('上传失败：' + err.message, 'err'); }
+    };
+  }
+  await lvLoadSources();
+  renderLvMode();
+  pollLvBg();
+}
+
+function renderLvMode() {
+  const root = $('#viewLongvid'); if (!root) return;
+  const curLv = LV_MODES.find(x => x.id === _lv.mode) || LV_MODES[0];
+  const tEl = $('#lvHeadTitle', root);
+  if (tEl) tEl.textContent = curLv.label;
+  $('#lvPanePrep', root).classList.toggle('hidden', _lv.mode !== 'prep');
+  $('#lvPaneCuts', root).classList.toggle('hidden', _lv.mode !== 'cuts');
+  if (_lv.mode === 'prep') renderLvPrepPane();
+  else renderLvCutPane();
+}
+
+function renderLvPrepPane() {
+  const pane = $('#lvPanePrep'); if (!pane) return;
+  if (!pane.dataset.init) {
+    pane.dataset.init = '1';
+    pane.innerHTML = `<div class="lv-grid">
+      <div>
+        <div class="lv-card">
+          <div class="lv-sec-t"><span>预处理方案</span><span id="prepModesHeadAct"><small>选一种处理方式</small></span></div>
+          <div class="prep-modes" id="prepModes" style="margin-bottom:10px"></div>
+          <div class="prep-opts" id="prepOpts" style="margin-bottom:0"></div>
+          <div class="lv-acts">
+            <button class="gbtn" id="prepPvBtn">${ic('image', 's')}单帧预览</button>
+            <button class="gbtn ask-ok" id="prepRunBtn">${ic('spark', 's')}开始预处理整段视频</button>
+            <button class="gbtn hidden" id="prepCanBtn">取消</button>
+          </div>
+          <div class="hint" style="margin-top:8px">提示词里不要写“蒙版/骨架/模糊”，正常描述目标人物即可。</div>
+        </div>
+      </div>
+      <div>
+        <div class="lv-card">
+          <div class="lv-sec-t"><span>原视频与效果对比</span><span class="prep-cmp-tools" id="prepCmpTools"><small>完成后自动存入素材库</small></span></div>
+          <div id="prepProg"></div>
+          <div class="prep-cmp" id="prepCompare">
+            <div class="prep-cmp-box" id="prepOrigBox">
+              <div class="prep-cmp-head"><b id="prepOrigTitle">原视频</b><button class="link hidden" id="prepUseCurT" title="将原视频当前播放时间设为单帧预览时间点">取当前时间</button></div>
+              <div class="prep-cmp-media" id="prepOrigMedia"></div>
+            </div>
+            <div class="prep-cmp-box" id="prepProcBox">
+              <div class="prep-cmp-head"><b id="prepProcTitle">对比预览</b><button class="link hidden" id="prepToggleCmpView"></button></div>
+              <div class="prep-cmp-media" id="prepProcMedia"></div>
+            </div>
+          </div>
+          <div id="prepOutBar"></div>
+        </div>
+      </div>
+    </div>`;
+    $('#prepUseCurT', pane).onclick = () => {
+      const ov = $('#prepOrigVid', pane);
+      if (!ov) return;
+      _prepCfg.t_sec = +(ov.currentTime || 0).toFixed(1);
+      renderLvPrepOpts();
+      toast(`已将预览时间点设为 ${_prepCfg.t_sec.toFixed(1)}s`, 'info');
+    };
+    $('#prepToggleCmpView', pane).onclick = () => {
+      _lv.prepView = _lv.prepView === 'video' ? 'preview' : 'video';
+      renderLvPrepCompare();
+    };
+    $('#prepPvBtn', pane).onclick = async () => {
+      if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
+      if (!(_lv.stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      const pvBtn = $('#prepPvBtn', pane);
+      pvBtn.disabled = true; pvBtn.innerHTML = '<i class="prep-spin"></i>预览生成中…';
+      if (!_lv.stData.job || _lv.stData.job.state !== 'running') {
+        $('#prepProg', pane).innerHTML = `<div class="prep-prog" style="margin-top:0;margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在提取并处理单帧预览…</b><span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></div><div class="prep-bar indet"><i></i></div></div>`;
+      }
+      try {
+        const r = await api('/api/preprocess/preview', { path: _lv.curPath, mode: _prepCfg.mode, opts: _prepCfg, t_sec: _prepCfg.t_sec });
+        if (!r.ok) return toast(r.error || '预览失败', 'err');
+        const inf = r.info || {}, devTag = inf.provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU';
+        _lv.prepPreview = {
+          orig_url: r.orig_url,
+          proc_url: r.proc_url,
+          t_sec: +_prepCfg.t_sec || 0,
+          meta: `${inf.ms || 0} ms · ${devTag} · ${inf.face ? '已识别面部' : (inf.person ? '已识别人体' : '未检出主体')}`,
+        };
+        _lv.prepView = 'preview';
+        renderLvPrepCompare();
+        const ov = $('#prepOrigVid', pane);
+        if (ov && ov.paused) { try { ov.currentTime = _lv.prepPreview.t_sec; } catch (_) {} }
+      } catch (err) { toast('预览失败：' + err.message, 'err'); }
+      finally {
+        pvBtn.disabled = false; pvBtn.innerHTML = `${ic('image', 's')}单帧预览`;
+        if (!_lv.stData.job || _lv.stData.job.state !== 'running') $('#prepProg', pane).innerHTML = '';
+      }
+    };
+    $('#prepRunBtn', pane).onclick = async () => {
+      if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
+      if (!(_lv.stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      const runBtn = $('#prepRunBtn', pane);
+      runBtn.disabled = true; $('#prepCanBtn', pane).classList.remove('hidden');
+      $('#prepProg', pane).innerHTML = `<div class="prep-prog" style="margin-top:0;margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在启动视频预处理…</b><span>准备中</span></div><div class="prep-bar indet"><i></i></div></div>`;
+      const r = await api('/api/preprocess/run', { path: _lv.curPath, mode: _prepCfg.mode, opts: _prepCfg }).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok) {
+        runBtn.disabled = false; $('#prepCanBtn', pane).classList.add('hidden'); $('#prepProg', pane).innerHTML = '';
+        return toast(r.error || '启动失败', 'err');
+      }
+      pollLvBg();
+    };
+    $('#prepCanBtn', pane).onclick = () => api('/api/preprocess/cancel', {}).then(() => pollLvBg());
+  }
+  renderLvPrepModels();
+  renderLvPrepModes();
+  renderLvPrepOpts();
+  renderLvPrepCompare();
+  renderLvPrepJob();
+}
+
+function renderLvPrepCompare() {
+  const pane = $('#lvPanePrep'); if (!pane || !pane.dataset.init) return;
+  const origTitle = $('#prepOrigTitle', pane), origMedia = $('#prepOrigMedia', pane), useCurBtn = $('#prepUseCurT', pane);
+  const procTitle = $('#prepProcTitle', pane), procMedia = $('#prepProcMedia', pane), togBtn = $('#prepToggleCmpView', pane);
+  const tools = $('#prepCmpTools', pane), outBar = $('#prepOutBar', pane);
+  const curV = _lv.videos.find(x => x.path === _lv.curPath);
+
+  // 左侧：原视频播放器（仅在路径变更时重建，避免轮询打断播放）
+  if (_lv.curPath) {
+    const durStr = curV && curV.meta && curV.meta.duration ? ` (${curV.meta.duration.toFixed(1)}s)` : '';
+    origTitle.textContent = `原视频 · ${curV ? curV.name : _lv.curPath.split(/[\\/]/).pop()}${durStr}`;
+    useCurBtn.classList.remove('hidden');
+    if (origMedia.dataset.src !== _lv.curPath) {
+      origMedia.dataset.src = _lv.curPath;
+      origMedia.innerHTML = `<video id="prepOrigVid" src="${fileUrl(_lv.curPath)}" controls playsinline preload="metadata"></video>`;
+    }
+  } else {
+    origTitle.textContent = '原视频';
+    useCurBtn.classList.add('hidden');
+    origMedia.dataset.src = '';
+    origMedia.innerHTML = '<div class="prep-cmp-empty">请先在上方选择或上传一段视频</div>';
+  }
+
+  // 右侧：对比视频 或 单帧预览
+  const hasVid = !!(_lv.prepOutAsset && _lv.prepOutAsset.asset);
+  const hasPv = !!_lv.prepPreview;
+  const showVid = hasVid && (_lv.prepView === 'video' || !hasPv);
+  const showPv = hasPv && !showVid;
+
+  if (hasVid && hasPv) {
+    togBtn.classList.remove('hidden');
+    togBtn.textContent = showVid ? '查看单帧预览' : '切回对比视频';
+  } else {
+    togBtn.classList.add('hidden');
+  }
+
+  if (showVid) {
+    const { asset, provider } = _lv.prepOutAsset;
+    procTitle.textContent = `对比视频 · ${asset.name}${provider || ''}`;
+    if (procMedia.dataset.src !== asset.path) {
+      procMedia.dataset.src = asset.path;
+      procMedia.innerHTML = `<video id="prepProcVid" src="${fileUrl(asset.path)}" controls playsinline loop preload="metadata"></video>`;
+    }
+  } else if (showPv) {
+    const pv = _lv.prepPreview;
+    procTitle.textContent = `单帧效果 (${pv.t_sec.toFixed(1)}s · ${pv.meta})`;
+    const pvKey = 'pv:' + pv.proc_url;
+    if (procMedia.dataset.src !== pvKey) {
+      procMedia.dataset.src = pvKey;
+      procMedia.innerHTML = `<img src="${pv.proc_url}" alt="单帧预处理效果">`;
+    }
+  } else {
+    procTitle.textContent = '对比视频';
+    procMedia.dataset.src = '';
+    procMedia.innerHTML = '<div class="prep-cmp-empty">点击左侧「单帧预览」查看单帧效果，<br>或「开始预处理整段视频」在此并排播放对比视频。</div>';
+  }
+
+  // 顶部同步播放工具条（仅在双视频均就绪时显示）
+  if (_lv.curPath && showVid) {
+    if (!tools.dataset.syncReady) {
+      tools.dataset.syncReady = '1';
+      tools.innerHTML = `<button class="gbtn" id="prepSyncPlay">${ic('play', 's')}同步播放 / 暂停</button><button class="gbtn" id="prepSyncReset">${ic('redo', 's')}从头同步</button>`;
+      $('#prepSyncPlay', tools).onclick = () => {
+        const ov = $('#prepOrigVid', pane), pv = $('#prepProcVid', pane);
+        if (!ov || !pv) return;
+        if (ov.paused || pv.paused) {
+          try { pv.currentTime = Math.min(ov.currentTime || 0, isFinite(pv.duration) ? pv.duration : ov.currentTime || 0); } catch (_) {}
+          ov.play().catch(() => {});
+          pv.play().catch(() => {});
+        } else {
+          ov.pause(); pv.pause();
+        }
+      };
+      $('#prepSyncReset', tools).onclick = () => {
+        const ov = $('#prepOrigVid', pane), pv = $('#prepProcVid', pane);
+        if (!ov || !pv) return;
+        try { ov.currentTime = 0; pv.currentTime = 0; } catch (_) {}
+        ov.play().catch(() => {});
+        pv.play().catch(() => {});
       };
     }
-  };
+  } else {
+    tools.dataset.syncReady = '';
+    tools.innerHTML = '<small>完成后自动存入素材库</small>';
+  }
 
-  const refreshStatus = async () => {
-    if (closed) return;
-    let r = null, errMsg = '';
-    try {
-      r = await api('/api/preprocess/status');
-    } catch (e) {
-      errMsg = e && e.message ? e.message : '请求失败';
-    }
-    if (closed) return;
-    if (!r || !r.ok) {
-      const why = (r && r.error) || errMsg || '无响应';
-      $('#prepModels', el).innerHTML = `<span class="prep-badge miss">无法连接预处理接口（${esc(why)}）— 如果刚更新了代码，请重启工作台服务</span>
-        <button class="gbtn" id="prepRetryBtn" style="height:26px;padding:0 10px;margin-left:auto;font-size:12px">重试</button>`;
-      const rb = $('#prepRetryBtn', el);
-      if (rb) rb.onclick = refreshStatus;
-      return;
-    }
-    stData = r;
-    renderModels();
-    renderModes();
-    renderJob();
-  };
-
-  $('#prepUp', el).onclick = () => $('#prepFile', el).click();
-  $('#prepFile', el).onchange = async e => {
-    const f = e.target.files[0]; e.target.value = '';
-    if (!f) return;
-    toast('正在上传视频到素材库…', 'info');
-    try {
-      const up = await fetch('/api/upload', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f }).then(x => x.json());
-      if (!up.ok) return toast(up.error || '上传失败', 'err');
-      await loadSources(up.path);
-      renderOpts();
-      toast('已上传并选中：' + up.name, 'ok');
-    } catch (err) { toast('上传失败：' + err.message, 'err'); }
-  };
-
-  $('#prepPvBtn', el).onclick = async () => {
-    if (!curPath) return toast('请先选择或上传一段视频', 'err');
-    if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
-    const pvBtn = $('#prepPvBtn', el);
-    pvBtn.disabled = true;
-    pvBtn.innerHTML = '<i class="prep-spin"></i>预览生成中…';
-    if (!stData.job || stData.job.state !== 'running') {
-      $('#prepProg', el).innerHTML = `<div class="prep-prog"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在提取并处理单帧预览…</b><span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></div><div class="prep-bar indet"><i></i></div></div>`;
-    }
-    try {
-      const r = await api('/api/preprocess/preview', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg, t_sec: _prepCfg.t_sec });
-      if (!r.ok) return toast(r.error || '预览失败', 'err');
-      const inf = r.info || {};
-      const devTag = inf.provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU';
-      $('#prepOut', el).innerHTML = `<div class="prep-pv">
-        <div class="prep-pv-box"><span>原画面 (${(+_prepCfg.t_sec || 0).toFixed(1)}s)</span><img src="${r.orig_url}"></div>
-        <div class="prep-pv-box"><span>预处理效果 · ${inf.ms || 0} ms · ${devTag} · ${inf.face ? '已识别面部' : (inf.person ? '已识别人体' : '未检出主体')}</span><img src="${r.proc_url}"></div>
+  // 底部一键设为参考视频操作条
+  if (hasVid) {
+    const asset = _lv.prepOutAsset.asset;
+    if (outBar.dataset.asset !== asset.path) {
+      outBar.dataset.asset = asset.path;
+      outBar.innerHTML = `<div class="prep-out-bar">
+        <button class="gbtn ask-ok" id="prepUseRef" style="height:30px;padding:0 12px;font-size:12px">一键设为人物替换参考视频</button>
+        <span class="hint" style="margin:0">提示词里直接描述目标人物与动作，不要写“模糊/骨架/蒙版”。</span>
       </div>`;
-    } catch (err) { toast('预览失败：' + err.message, 'err'); }
-    finally {
-      pvBtn.disabled = false;
-      pvBtn.innerHTML = `${ic('image', 's')}单帧预览`;
-      if (!stData.job || stData.job.state !== 'running') $('#prepProg', el).innerHTML = '';
+      $('#prepUseRef', outBar).onclick = () => lvSetRefVideo(asset);
     }
-  };
+  } else {
+    outBar.dataset.asset = '';
+    outBar.innerHTML = '';
+  }
+}
 
-  $('#prepRunBtn', el).onclick = async () => {
-    if (!curPath) return toast('请先选择或上传一段视频', 'err');
-    if (!(stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击上方「一键下载缺失模型」', 'err');
-    const runBtn = $('#prepRunBtn', el);
-    runBtn.disabled = true;
-    $('#prepCanBtn', el).classList.remove('hidden');
-    $('#prepProg', el).innerHTML = `<div class="prep-prog"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在启动视频预处理…</b><span>准备中</span></div><div class="prep-bar indet"><i></i></div></div>`;
-    const r = await api('/api/preprocess/run', { path: curPath, mode: _prepCfg.mode, opts: _prepCfg }).catch(e => ({ ok: false, error: e.message }));
-    if (!r.ok) {
-      runBtn.disabled = false;
-      $('#prepCanBtn', el).classList.add('hidden');
-      $('#prepProg', el).innerHTML = '';
-      return toast(r.error || '启动失败', 'err');
+function renderLvPrepModels() {
+  const box = $('#prepModesHeadAct'); if (!box) return;
+  const ms = _lv.stData.models || {}, dl = _lv.stData.download;
+  const miss = Object.values(ms).filter(m => !m.exists && m.can_download);
+  if (dl && dl.state === 'running') {
+    const pct = dl.total ? Math.round(dl.got * 100 / dl.total) : 0;
+    box.innerHTML = `<small style="color:var(--accent)">正在下载 ${esc(dl.model || dl.key)} ${pct ? pct + '%' : ''}…</small>`;
+  } else if (dl && dl.state === 'error') {
+    box.innerHTML = `<small style="color:var(--warn);margin-right:6px">下载失败</small><button class="gbtn ask-ok" id="prepDlBtn" style="height:24px;padding:0 9px;font-size:11.5px">重试下载</button>`;
+  } else if (miss.length) {
+    box.innerHTML = `<button class="gbtn ask-ok" id="prepDlBtn" style="height:24px;padding:0 9px;font-size:11.5px">一键下载缺失模型</button>`;
+  } else {
+    box.innerHTML = '<small>选一种处理方式</small>';
+  }
+  const dlBtn = $('#prepDlBtn', box);
+  if (dlBtn) dlBtn.onclick = async () => {
+    const r = await api('/api/preprocess/download', { key: 'all' }).catch(e => ({ ok: false, error: e.message }));
+    if (!r.ok) return toast(r.error || '启动下载失败', 'err');
+    toast('开始后台下载预处理模型…', 'info');
+    pollLvBg();
+  };
+}
+
+function renderLvPrepModes() {
+  const box = $('#prepModes'); if (!box) return;
+  const readyMap = _lv.stData.modes || {};
+  box.innerHTML = PREP_MODES.map(m => {
+    const ok = readyMap[m.id];
+    return `<button class="prep-mcard ${_prepCfg.mode === m.id ? 'on' : ''}" data-pm="${m.id}">
+      <b><span>${esc(m.name)}</span><span class="prep-badge ${ok ? 'ok' : 'miss'}" style="font-weight:500;font-size:11px">${ok ? '可用' : '缺模型'}</span></b>
+      <small>${esc(m.desc)}</small></button>`;
+  }).join('');
+  box.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => { _prepCfg.mode = b.dataset.pm; renderLvPrepModes(); renderLvPrepOpts(); });
+}
+
+function renderLvPrepOpts() {
+  const box = $('#prepOpts'); if (!box) return;
+  const m = _prepCfg.mode, v = _lv.videos.find(x => x.path === _lv.curPath), dur = (v && v.meta && v.meta.duration) ? v.meta.duration : 15;
+  let html = '';
+  if (m === 'face_blur' || m === 'face_blur_landmarks') {
+    html += `<div class="prep-opt"><label>模糊强度（越大越糊）</label><select id="poBlur">
+      <option value="auto" ${_prepCfg.blur_level === 'auto' ? 'selected' : ''}>自动</option>
+      ${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${String(_prepCfg.blur_level) === String(n) ? 'selected' : ''}>${n} 档</option>`).join('')}
+    </select></div>`;
+  }
+  if (m === 'face_blur_landmarks') {
+    html += `<label class="prep-chk"><input type="checkbox" id="poHair" ${_prepCfg.blur_hair ? 'checked' : ''}>同时模糊头发</label>
+      <label class="prep-chk"><input type="checkbox" id="poBrow" ${_prepCfg.draw_brow_line ? 'checked' : ''}>画紫色眉眼折线</label>
+      <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>画眼/嘴关键点</label>`;
+  }
+  if (m === 'seg_pose') {
+    html += `<div class="prep-opt"><label>蒙版不透明度 <span class="num">${Math.round(_prepCfg.mask_alpha * 100)}%</span></label>
+      <input type="range" id="poAlpha" min="0.3" max="1" step="0.05" value="${_prepCfg.mask_alpha}"></div>`;
+  }
+  if (m === 'seg_pose' || m === 'pose_only') {
+    html += `<label class="prep-chk"><input type="checkbox" id="poHands" ${_prepCfg.draw_hands ? 'checked' : ''}>绘制手部骨架</label>
+      <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>绘制面部/嘴唇点</label>`;
+  }
+  html += `<div class="prep-opt"><label>运行设备</label><select id="poDev">
+      <option value="auto" ${_prepCfg.device !== 'cpu' ? 'selected' : ''}>CUDA GPU 优先（自动回退 CPU）</option>
+      <option value="cpu" ${_prepCfg.device === 'cpu' ? 'selected' : ''}>仅 CPU（零显存）</option>
+    </select></div>
+    <div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
+      <input type="range" id="poTime" min="0" max="${Math.max(0.5, dur - 0.1).toFixed(1)}" step="0.1" value="${Math.min(dur, +_prepCfg.t_sec || 0)}"></div>
+    <div class="prep-opt"><label>截取起始 (秒，可留空)</label><input type="number" id="poStart" min="0" step="0.1" value="${esc(_prepCfg.start)}" placeholder="0"></div>
+    <div class="prep-opt"><label>截取结束 (秒，可留空)</label><input type="number" id="poEnd" min="0" step="0.1" value="${esc(_prepCfg.end)}" placeholder="整段"></div>`;
+  box.innerHTML = html;
+  const paint = n => { if (!n) return; const mn = +n.min || 0, mx = +n.max || 1, val = +n.value || 0; n.style.setProperty('--p', (mx > mn ? clamp((val - mn) / (mx - mn) * 100, 0, 100) : 0) + '%'); };
+  paint($('#poAlpha', box)); paint($('#poTime', box));
+  const bind = (id, fn) => { const n = $(id, box); if (n) n.onchange = n.oninput = () => { paint(n); fn(n); }; };
+  bind('#poBlur', n => { _prepCfg.blur_level = n.value; });
+  bind('#poDev', n => { _prepCfg.device = n.value; });
+  bind('#poHair', n => { _prepCfg.blur_hair = n.checked; });
+  bind('#poBrow', n => { _prepCfg.draw_brow_line = n.checked; });
+  bind('#poDots', n => { _prepCfg.draw_face_dots = n.checked; });
+  bind('#poHands', n => { _prepCfg.draw_hands = n.checked; });
+  bind('#poAlpha', n => { _prepCfg.mask_alpha = +n.value; n.previousElementSibling.querySelector('.num').textContent = Math.round(_prepCfg.mask_alpha * 100) + '%'; });
+  bind('#poTime', n => { _prepCfg.t_sec = +n.value; n.previousElementSibling.querySelector('.num').textContent = _prepCfg.t_sec.toFixed(1) + 's'; });
+  bind('#poStart', n => { _prepCfg.start = n.value; });
+  bind('#poEnd', n => { _prepCfg.end = n.value; });
+}
+
+function renderLvPrepJob() {
+  const pane = $('#lvPanePrep'); if (!pane || !pane.dataset.init) return;
+  const j = _lv.stData.job, running = j && j.state === 'running';
+  $('#prepRunBtn', pane).disabled = !!running;
+  $('#prepCanBtn', pane).classList.toggle('hidden', !running);
+  if (!j || !j.id) { $('#prepProg', pane).innerHTML = ''; return; }
+  const hasPct = j.total > 0 && j.done > 0;
+  const pct = hasPct ? Math.min(100, Math.round(j.done * 100 / j.total)) : (running ? 38 : 100);
+  $('#prepProg', pane).innerHTML = `<div class="prep-prog" style="margin-top:0;margin-bottom:10px">
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px">
+      <b>${running ? '<i class="prep-spin"></i>正在预处理…' : (j.state === 'done' ? '预处理完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '预处理失败'))}</b>
+      <span class="num">${esc(j.message || '')}</span>
+    </div>
+    <div class="prep-bar ${running && !hasPct ? 'indet' : ''}"><i style="width:${pct}%"></i></div>
+  </div>`;
+  if (j.state === 'done' && j.asset && j.id !== _lv.lastPrepDoneId) {
+    _lv.lastPrepDoneId = j.id;
+    lvLoadSources(_lv.curPath);
+    const stProv = (j.stats && j.stats.provider) ? (j.stats.provider === 'CUDAExecutionProvider' ? ' · CUDA GPU' : ' · CPU') : '';
+    _lv.prepOutAsset = { asset: j.asset, provider: stProv };
+    _lv.prepView = 'video';
+    renderLvPrepCompare();
+  }
+}
+
+// ---------- 模式二：视频自动切镜（切为多段素材入库，不进任务中心）
+function renderLvCutPane() {
+  const pane = $('#lvPaneCuts'); if (!pane) return;
+  const v = _lv.videos.find(x => x.path === _lv.curPath);
+  const selCount = _lv.cutSegs.filter(s => s.on).length;
+  pane.innerHTML = `<div class="lv-grid">
+    <div>
+      <div class="lv-card">
+        <div class="lv-sec-t"><span>自动切镜参数</span><small>基于画面转场自动切分为多段素材</small></div>
+        <div class="prep-opts" style="margin-bottom:0">
+          <div class="prep-opt">
+            <label>切镜敏感度阈值 <span class="num" id="cutThVal">${_lv.cutThreshold.toFixed(2)}</span></label>
+            <input type="range" id="cutTh" min="0.15" max="0.65" step="0.05" value="${_lv.cutThreshold}">
+            <span class="hint" style="margin:0">越小越敏感（切得越细），默认 0.30</span>
+          </div>
+          <div class="prep-opt">
+            <label>过滤短镜头 <span class="num" id="cutMinVal">${_lv.cutMinDur.toFixed(1)}s</span></label>
+            <input type="range" id="cutMin" min="0.5" max="5.0" step="0.5" value="${_lv.cutMinDur}">
+            <span class="hint" style="margin:0">低于此时长的片段默认不勾选</span>
+          </div>
+        </div>
+        <div class="lv-acts">
+          <button class="gbtn ask-ok" id="cutDetectBtn">${ic('scissors', 's')}自动识别镜头</button>
+          <button class="gbtn" id="cutExportBtn" ${selCount ? '' : 'disabled'}>${ic('download', 's')}导出选中片段到素材库（${selCount}）</button>
+          <button class="gbtn hidden" id="cutCanBtn">取消导出</button>
+        </div>
+        <div id="cutProg"></div>
+      </div>
+      <div class="lv-card">
+        <div class="lv-sec-t"><span>原视频试看</span><small>${v ? esc(v.name) : '未选择视频'}</small></div>
+        ${_lv.curPath ? `<video class="cut-player" id="cutVideo" src="${fileUrl(_lv.curPath)}" controls></video>` : '<div class="tc-empty">请先在上方选择或上传一段视频</div>'}
+        <div class="hint" style="margin:0">点击右侧任意镜头卡片可跳转到该镜头起始位置试看。</div>
+      </div>
+    </div>
+    <div>
+      <div class="lv-card">
+        <div class="lv-sec-t">
+          <span>识别到的镜头片段${_lv.cutSegs.length ? `（共 ${_lv.cutSegs.length} 段 · 已选 ${selCount} 段）` : ''}</span>
+          <span style="display:flex;gap:6px">
+            <button class="link" id="cutAllBtn" ${_lv.cutSegs.length ? '' : 'disabled'}>全选</button>
+            <button class="link" id="cutInvBtn" ${_lv.cutSegs.length ? '' : 'disabled'}>反选</button>
+          </span>
+        </div>
+        ${_lv.cutSegs.length ? `
+          <div class="cut-bar-wrap">
+            <div class="cut-bar" id="cutBar">${_lv.cutSegs.map((s, i) => {
+              const w = _lv.cutDuration > 0 ? Math.max(2, s.dur / _lv.cutDuration * 100) : (100 / _lv.cutSegs.length);
+              return `<button class="cut-seg ${s.on ? 'on' : ''} ${_lv.cutActiveIdx === i ? 'cur' : ''}" data-ci="${i}" style="flex:${w}" title="镜头 ${s.idx}：${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s (${s.dur.toFixed(1)}s)">#${s.idx}</button>`;
+            }).join('')}</div>
+          </div>
+          <div class="cut-grid" id="cutGrid">${_lv.cutSegs.map((s, i) => `
+            <div class="cut-card ${s.on ? 'on' : ''}" data-cc="${i}">
+              <div class="cut-card-top">
+                <input type="checkbox" data-ck="${i}" ${s.on ? 'checked' : ''}>
+                <b>镜头 ${String(s.idx).padStart(2, '0')}</b>
+                <span class="cut-dur">${s.dur.toFixed(1)}s</span>
+              </div>
+              <div class="cut-card-meta"><span>${mmss(s.start)} → ${mmss(s.end)}</span><span>${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s</span></div>
+              <div class="cut-card-acts">
+                <button class="link" data-play="${i}">${ic('play', 's')}试看</button>
+              </div>
+            </div>`).join('')}</div>` : '<div class="tc-empty">点击左侧「自动识别镜头」，自动检测转场切点并拆分为多段素材。</div>'}
+      </div>
+      <div class="lv-card" id="cutOutCard" style="display:none">
+        <div class="lv-sec-t">
+          <span id="cutOutTitle">已导出素材</span>
+          <button class="gbtn ask-ok" id="cutBatchQueueBtn" style="height:30px;padding:0 12px;font-size:12px">${ic('spark', 's')}批量加入人物替换任务</button>
+        </div>
+        <div class="hint" style="margin:0 0 8px">所有切片已直接写入素材库；你也可以单段设为参考视频，或按当前「人物替换」配置批量排队进入任务中心。</div>
+        <div class="cut-out-grid" id="cutOutGrid"></div>
+      </div>
+    </div>
+  </div>`;
+
+  const paint = n => { if (!n) return; const mn = +n.min || 0, mx = +n.max || 1, val = +n.value || 0; n.style.setProperty('--p', (mx > mn ? clamp((val - mn) / (mx - mn) * 100, 0, 100) : 0) + '%'); };
+  const thIn = $('#cutTh', pane), minIn = $('#cutMin', pane);
+  paint(thIn); paint(minIn);
+  thIn.oninput = () => { _lv.cutThreshold = +thIn.value; paint(thIn); $('#cutThVal', pane).textContent = _lv.cutThreshold.toFixed(2); };
+  minIn.oninput = () => {
+    _lv.cutMinDur = +minIn.value; paint(minIn); $('#cutMinVal', pane).textContent = _lv.cutMinDur.toFixed(1) + 's';
+    if (_lv.cutSegs.length) { _lv.cutSegs.forEach(s => { s.on = s.dur >= _lv.cutMinDur; }); renderLvCutPane(); }
+  };
+  $('#cutDetectBtn', pane).onclick = async () => {
+    if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
+    const btn = $('#cutDetectBtn', pane);
+    btn.disabled = true; btn.innerHTML = '<i class="prep-spin"></i>正在识别切点…';
+    try {
+      const r = await api('/api/cuts', { path: _lv.curPath, threshold: _lv.cutThreshold });
+      if (!r.ok) return toast(r.error || '切镜识别失败', 'err');
+      const dur = +r.duration || 0;
+      const pts = [0, ...(r.cuts || []).filter(t => t > 0.25 && t < dur - 0.25), dur];
+      _lv.cutDuration = dur;
+      _lv.cutSegs = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1], d = b - a;
+        if (d >= 0.25) _lv.cutSegs.push({ idx: _lv.cutSegs.length + 1, start: a, end: b, dur: d, on: d >= _lv.cutMinDur });
+      }
+      _lv.cutActiveIdx = _lv.cutSegs.length ? 0 : -1;
+      toast(`识别到 ${_lv.cutSegs.length} 个镜头片段`, 'ok');
+      renderLvCutPane();
+    } catch (e) { toast('识别失败：' + e.message, 'err'); }
+    finally { btn.disabled = false; btn.innerHTML = `${ic('scissors', 's')}自动识别镜头`; }
+  };
+  $('#cutAllBtn', pane).onclick = () => { const allOn = _lv.cutSegs.every(s => s.on); _lv.cutSegs.forEach(s => { s.on = !allOn; }); renderLvCutPane(); };
+  $('#cutInvBtn', pane).onclick = () => { _lv.cutSegs.forEach(s => { s.on = !s.on; }); renderLvCutPane(); };
+  const seekSeg = i => {
+    const s = _lv.cutSegs[i], vid = $('#cutVideo', pane);
+    if (!s || !vid) return;
+    _lv.cutActiveIdx = i;
+    vid.currentTime = s.start;
+    vid.play().catch(() => {});
+    pane.querySelectorAll('.cut-seg').forEach((b, k) => b.classList.toggle('cur', k === i));
+  };
+  pane.querySelectorAll('[data-ci]').forEach(b => b.onclick = () => seekSeg(+b.dataset.ci));
+  pane.querySelectorAll('[data-play]').forEach(b => b.onclick = () => seekSeg(+b.dataset.play));
+  pane.querySelectorAll('[data-ck]').forEach(c => c.onchange = () => { _lv.cutSegs[+c.dataset.ck].on = c.checked; renderLvCutPane(); });
+  $('#cutExportBtn', pane).onclick = async () => {
+    const picked = _lv.cutSegs.filter(s => s.on);
+    if (!picked.length) return toast('请至少勾选 1 个镜头片段', 'err');
+    const r = await api('/api/cuts/split', { path: _lv.curPath, segments: picked.map(s => ({ idx: s.idx, start: s.start, end: s.end })) }).catch(e => ({ ok: false, error: e.message }));
+    if (!r.ok) return toast(r.error || '启动切分失败', 'err');
+    toast(`开始导出 ${picked.length} 段素材…`, 'info');
+    pollLvBg();
+  };
+  $('#cutCanBtn', pane).onclick = () => api('/api/cuts/split_cancel', {}).then(() => pollLvBg());
+  renderLvCutJob();
+}
+
+function renderLvCutJob() {
+  const pane = $('#lvPaneCuts'); if (!pane) return;
+  const j = _lv.cutJob, running = !!(j && j.state === 'running');
+  const expBtn = $('#cutExportBtn', pane), canBtn = $('#cutCanBtn', pane), prog = $('#cutProg', pane);
+  if (expBtn) expBtn.disabled = running || !_lv.cutSegs.some(s => s.on);
+  if (canBtn) canBtn.classList.toggle('hidden', !running);
+  if (prog) {
+    if (!j || !j.id) { prog.innerHTML = ''; }
+    else {
+      const pct = j.total > 0 ? Math.min(100, Math.round((j.done || 0) * 100 / j.total)) : (running ? 30 : 100);
+      prog.innerHTML = `<div class="prep-prog">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px">
+          <b>${running ? '<i class="prep-spin"></i>正在切分导出…' : (j.state === 'done' ? '切分完成（已存入素材库）' : (j.state === 'cancelled' ? '已取消' : '切分失败'))}</b>
+          <span class="num">${esc(j.message || '')}</span>
+        </div>
+        <div class="prep-bar ${running && !j.done ? 'indet' : ''}"><i style="width:${pct}%"></i></div>
+      </div>`;
     }
-    refreshStatus();
-  };
-  $('#prepCanBtn', el).onclick = () => api('/api/preprocess/cancel', {}).then(() => refreshStatus());
+  }
+  const outCard = $('#cutOutCard', pane), outGrid = $('#cutOutGrid', pane);
+  if (outCard && outGrid && j && Array.isArray(j.assets) && j.assets.length) {
+    if (j.state === 'done' && j.id !== _lv.lastCutDoneId) {
+      _lv.lastCutDoneId = j.id;
+      lvLoadSources();
+      toast(`已导出 ${j.assets.length} 段素材到素材库`, 'ok');
+    }
+    outCard.style.display = '';
+    $('#cutOutTitle', pane).textContent = `已导出素材（${j.assets.length} 段）`;
+    outGrid.innerHTML = j.assets.map((a, i) => `<div class="cut-out-it">
+      <video src="${fileUrl(a.path)}" controls preload="metadata"></video>
+      <b title="${esc(a.name)}">${esc(a.name)}</b>
+      <div class="cut-out-acts">
+        <span class="num" style="font-size:11.5px;color:var(--muted)">${a.meta && a.meta.duration ? a.meta.duration.toFixed(1) + 's' : ''}</span>
+        <span class="grow"></span>
+        <button class="link" data-cut-use="${i}">设为参考视频</button>
+      </div>
+    </div>`).join('');
+    outGrid.querySelectorAll('[data-cut-use]').forEach(b => b.onclick = () => lvSetRefVideo(j.assets[+b.dataset.cutUse]));
+    const batchBtn = $('#cutBatchQueueBtn', pane);
+    if (batchBtn) batchBtn.onclick = () => batchQueueCutAssets(j.assets);
+  }
+}
 
-  renderModes();
-  renderOpts();
-  await loadSources();
-  await refreshStatus();
-  renderOpts();
-  pollT = setInterval(() => {
-    if ((stData.job && stData.job.state === 'running') || (stData.download && stData.download.state === 'running')) refreshStatus();
-  }, 800);
+async function batchQueueCutAssets(assets) {
+  if (!assets || !assets.length) return;
+  const s = ST.ref;
+  if (!(s.assets.pics || []).length && !(s.refmods || []).some(x => x.name)) {
+    return toast('请先在「人物替换」页上传至少 1 张人物图（或选择 RefMod），再批量提交任务', 'err', 4500);
+  }
+  if (!(s.prompt || '').trim()) {
+    return toast('请先在「人物替换」页填写提示词，再批量提交任务', 'err', 4500);
+  }
+  if (!(await askBox(`批量提交 ${assets.length} 条人物替换任务？`, {
+    sub: '将使用「人物替换」当前的人物图、提示词和参数，为每段切好的视频分别创建一条 H3 生成任务，并依次进入任务中心排队。',
+    ok: `提交 ${assets.length} 条任务`, cancel: '取消',
+  }))) return;
+  const prevVideo = deep(s.assets.video || []);
+  const prevTab = tab;
+  let okN = 0, failN = 0, lastErr = '';
+  try {
+    tab = 'ref';
+    for (const a of assets) {
+      s.assets.video = [{ ...a }];
+      let jobs;
+      try { jobs = buildJobs(); } catch (e) { failN++; lastErr = e.message; continue; }
+      for (const job of jobs) {
+        const r = await api('/api/jobs', job).catch(() => ({ ok: false }));
+        if (r.ok) okN++; else { failN++; lastErr = r.error || '提交失败'; }
+      }
+    }
+  } finally {
+    s.assets.video = prevVideo;
+    tab = prevTab;
+  }
+  toast(`已提交 ${okN} 条人物替换任务到任务中心` + (failN ? `（${failN} 条未提交${lastErr ? '：' + lastErr : ''}）` : ''), okN ? 'ok' : 'err', 5000);
+  poll();
+  if (okN) switchPage('tasks');
+}
+
+// ================================================================== H3 任务中心主页（仅管理 H3 生成任务）
+const _tc = { mode: 'all', status: 'all' };
+
+async function moveJob(id, dir) {
+  const r = await api('/api/jobs/move', { id, dir }).catch(e => ({ ok: false, error: e.message }));
+  if (!r.ok) toast(r.error || '调整顺序失败', 'err');
+  poll();
+}
+
+function renderTaskCenter() {
+  const root = $('#viewTasks');
+  if (!root || page !== 'tasks') return;
+  const cur = STATUS.current || null;
+  const queue = STATUS.queue || [];
+  const hist = (HIST || []).filter(h => TAB_IDS.includes(h.tab));
+  const doneCnt = hist.filter(h => h.status === 'done').length;
+  const failCnt = hist.filter(h => h.status === 'failed').length;
+
+  const matchMode = t => _tc.mode === 'all' || t === _tc.mode;
+  const showActive = _tc.status === 'all' || _tc.status === 'active';
+  const showHist = _tc.status === 'all' || _tc.status === 'done' || _tc.status === 'failed';
+
+  const curMatch = cur && showActive && matchMode(cur.tab) ? cur : null;
+  const qList = showActive ? queue.filter(j => matchMode(j.tab)) : [];
+  const hList = showHist ? hist.filter(h => {
+    if (!matchMode(h.tab)) return false;
+    if (_tc.status === 'done') return h.status === 'done';
+    if (_tc.status === 'failed') return h.status === 'failed';
+    return true;
+  }).slice(0, 60) : [];
+
+  const lm = _lastLiveMeta || {};
+  const runCardHtml = curMatch ? `
+    <div class="tc-run">
+      <div class="tc-run-top">
+        ${lm.pvOk ? `<button class="tc-run-pv" id="tcRunPv" title="前往舞台查看实时预览"><img src="${lm.pvSrc}" alt=""></button>` : ''}
+        <div class="tc-run-info">
+          <div class="tc-row-h">
+            <span class="tc-tag">${esc(TABS[curMatch.tab].short)}</span>
+            <b style="font-size:14px">正在生成</b>
+            ${lm.barPct != null ? `<span class="tc-tag num">${Math.round(lm.barPct)}%</span>` : ''}
+            <span class="num" style="font-size:12px;color:var(--muted)">${curMatch.frames ? curMatch.frames + ' 帧' : ''}${curMatch.size ? ' · ' + curMatch.size : ''} · 已用 ${mmss(curMatch.elapsed)}${lm.eta ? ' · ' + esc(lm.eta) : ''}</span>
+          </div>
+          <p>${esc(curMatch.prompt || '（无提示词）')}</p>
+        </div>
+        <div class="tc-acts">
+          <button class="link" id="tcGoStage">前往舞台</button>
+          <button class="xbtn" id="tcCancelCur">取消</button>
+        </div>
+      </div>
+      <div class="run-bar ${lm.barPct == null ? 'indet' : ''}" style="margin:12px 0 9px"><i style="width:${lm.barPct != null ? lm.barPct : 30}%"></i></div>
+      <div class="run-steps">${lm.stage === '截取视频' || lm.stage === '脸部模糊' ? `<span class="on">${lm.stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === lm.idx ? 'on' : i < lm.idx ? 'done' : ''}">${i < lm.idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>
+    </div>` : (showActive ? '<div class="tc-empty">当前没有正在执行的 H3 任务</div>' : '');
+
+  const qHtml = qList.length ? `<div class="tc-list">${qList.map((j, i) => `
+    <div class="tc-row">
+      <span class="tc-idx">#${i + 1}</span>
+      <div class="tc-main">
+        <div class="tc-m1">
+          <span class="tc-tag">${esc((TABS[j.tab] && TABS[j.tab].short) || j.tab)}</span>
+          <b>排队等待</b>
+          <span>${j.frames ? j.frames + ' 帧' : ''}${j.size ? ' · ' + j.size : ''}${j.steps ? ' · ' + j.steps + ' 步' : ''}</span>
+        </div>
+        <p class="tc-p">${esc(j.prompt || '（无提示词）')}</p>
+      </div>
+      <div class="tc-acts">
+        ${i > 0 ? `<button class="link" data-mv="top" data-jid="${esc(j.id)}">置顶</button><button class="link" data-mv="up" data-jid="${esc(j.id)}">上移</button>` : ''}
+        ${i < qList.length - 1 ? `<button class="link" data-mv="down" data-jid="${esc(j.id)}">下移</button>` : ''}
+        <button class="xbtn" data-cx="${esc(j.id)}">取消</button>
+      </div>
+    </div>`).join('')}</div>` : '<div class="tc-empty">暂无排队中的 H3 任务</div>';
+
+  const hHtml = hList.length ? `<div class="tc-list">${hList.map(h => {
+    const ok = h.status === 'done', fail = h.status === 'failed';
+    const dur = (h.finished_at && h.started_at) ? mmss(h.finished_at - h.started_at) : '';
+    const thumb = h.poster || (h.out && h.tab === 'img' ? h.out : '');
+    return `<div class="tc-row">
+      <div class="tc-th">${thumb ? `<img src="${fileUrl(thumb)}" alt="">` : ic((TABS[h.tab] && TABS[h.tab].icon) || 'video', 's')}</div>
+      <div class="tc-main">
+        <div class="tc-m1">
+          <span class="tc-tag ${ok ? 'ok' : fail ? 'err' : 'muted'}">${ok ? '已完成' : fail ? '失败' : esc(h.status || '已结束')}</span>
+          <span class="tc-tag muted">${esc((TABS[h.tab] && TABS[h.tab].short) || h.tab)}</span>
+          <span>${dur ? '用时 ' + dur : ''}${h.request && h.request.size ? ' · ' + h.request.size : ''}</span>
+        </div>
+        <p class="tc-p">${esc(fail && h.error ? h.error : ((h.request && h.request.prompt) || '（无提示词）'))}</p>
+      </div>
+      <div class="tc-acts">
+        <button class="link" data-open-h="${esc(h.id)}" data-open-t="${esc(h.tab)}">打开查看</button>
+        <button class="xbtn" data-del-h="${esc(h.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join('')}</div>` : '<div class="tc-empty">暂无匹配的 H3 历史记录</div>';
+
+  root.innerHTML = `
+    <div class="pv-head">
+      <h2 class="pv-title">任务中心</h2>
+      <span class="pv-sub">仅管理 H3 生成任务（人物替换 / 首尾帧 / 文生视频 / 生图）</span>
+      <span class="grow"></span>
+      ${(cur || queue.length) ? `<button class="xbtn all" id="tcCancelAll">全部停止 · ${(cur ? 1 : 0) + queue.length}</button>` : ''}
+    </div>
+    <div class="pv-body">
+      <div class="tc-stats">
+        <div class="tc-stat acc"><span>正在运行</span><b>${cur ? 1 : 0}</b></div>
+        <div class="tc-stat"><span>等待队列</span><b>${queue.length}</b></div>
+        <div class="tc-stat ok"><span>近期完成</span><b>${doneCnt}</b></div>
+        <div class="tc-stat err"><span>近期失败</span><b>${failCnt}</b></div>
+      </div>
+      <div class="tc-bar">
+        <div class="tc-pills" id="tcModePills">
+          <button data-tm="all" class="${_tc.mode === 'all' ? 'on' : ''}">全部类型</button>
+          ${TAB_IDS.map(k => `<button data-tm="${k}" class="${_tc.mode === k ? 'on' : ''}">${esc(TABS[k].short)}</button>`).join('')}
+        </div>
+        <div class="tc-pills" id="tcStatPills">
+          <button data-ts="all" class="${_tc.status === 'all' ? 'on' : ''}">全部状态</button>
+          <button data-ts="active" class="${_tc.status === 'active' ? 'on' : ''}">运行与排队</button>
+          <button data-ts="done" class="${_tc.status === 'done' ? 'on' : ''}">已完成</button>
+          <button data-ts="failed" class="${_tc.status === 'failed' ? 'on' : ''}">失败</button>
+        </div>
+      </div>
+      ${showActive ? `<div class="tc-sec"><h3 class="tc-sec-h">正在运行 <span class="cnt">${curMatch ? 1 : 0}</span></h3>${runCardHtml}</div>
+      <div class="tc-sec"><h3 class="tc-sec-h">等待队列 <span class="cnt">${qList.length}</span></h3>${qHtml}</div>` : ''}
+      ${showHist ? `<div class="tc-sec"><h3 class="tc-sec-h">近期 H3 记录 <span class="cnt">${hList.length}</span></h3>${hHtml}</div>` : ''}
+    </div>`;
+
+  if ($('#tcCancelAll', root)) $('#tcCancelAll', root).onclick = () => cancelAll();
+  if ($('#tcCancelCur', root) && curMatch) $('#tcCancelCur', root).onclick = () => cancelJob(curMatch.id);
+  const goStage = () => { if (!curMatch) return; sel[curMatch.tab] = '-'; save(); switchTab(curMatch.tab); };
+  if ($('#tcGoStage', root)) $('#tcGoStage', root).onclick = goStage;
+  if ($('#tcRunPv', root)) $('#tcRunPv', root).onclick = goStage;
+  root.querySelectorAll('[data-tm]').forEach(b => b.onclick = () => { _tc.mode = b.dataset.tm; renderTaskCenter(); });
+  root.querySelectorAll('[data-ts]').forEach(b => b.onclick = () => { _tc.status = b.dataset.ts; renderTaskCenter(); });
+  root.querySelectorAll('[data-mv]').forEach(b => b.onclick = () => moveJob(b.dataset.jid, b.dataset.mv));
+  root.querySelectorAll('[data-cx]').forEach(b => b.onclick = () => cancelJob(b.dataset.cx));
+  root.querySelectorAll('[data-open-h]').forEach(b => b.onclick = () => {
+    const t = b.dataset.openT, id = b.dataset.openH;
+    if (TAB_IDS.includes(t)) { sel[t] = id; save(); switchTab(t); }
+  });
+  root.querySelectorAll('[data-del-h]').forEach(b => b.onclick = async () => {
+    const id = b.dataset.delH;
+    await api('/api/history/delete', { id, file: false });
+    await loadHist();
+    renderTaskCenter();
+  });
 }

@@ -2169,6 +2169,8 @@ RELAYS = {}          # 一次长片接力的各段成片：{relay_id: {段序号
 PREPROCESS_LOCK = threading.Lock()
 PREPROCESS_JOB = {}
 PREPROCESS_DL = {}
+CUTSPLIT_LOCK = threading.Lock()
+CUTSPLIT_JOB = {}
 RESUME_LOCK = threading.Lock()
 
 
@@ -3668,6 +3670,10 @@ class Handler(BaseHTTPRequestHandler):
                 "job": job_snap,
                 "download": dl_snap,
             })
+        if path == "/api/cuts/split_status":
+            with CUTSPLIT_LOCK:
+                snap = dict(CUTSPLIT_JOB) if CUTSPLIT_JOB else None
+            return self.send_json({"ok": True, "job": snap})
         if path == "/api/status":
             return self.send_json(self.status())
         if path == "/api/jobs/preview":
@@ -3807,6 +3813,82 @@ class Handler(BaseHTTPRequestHandler):
         dur = float((probe(src) or {}).get("duration") or 0)
         cuts = detect_cuts(src, dur, float(body.get("threshold") or 0.3))
         return self.send_json({"ok": True, "cuts": cuts, "duration": dur})
+
+    def post_api_cuts_split(self):
+        """按自动切镜片段把长视频批量切分为多段素材，直接入库到 inputs/，不占用 H3 任务队列。"""
+        body = self.read_json()
+        src = safe_file(body.get("path", ""))
+        if not src or kind_of(src.name) != "video":
+            return self.send_json({"ok": False, "error": "视频不存在"}, 404)
+        raw_segs = body.get("segments") or []
+        segs = []
+        for i, seg in enumerate(raw_segs):
+            try:
+                s = max(0.0, float(seg.get("start", 0)))
+                e = float(seg.get("end", 0))
+            except (TypeError, ValueError):
+                continue
+            if e - s >= 0.25:
+                segs.append({"start": s, "end": e, "idx": int(seg.get("idx", i + 1))})
+        if not segs:
+            return self.send_json({"ok": False, "error": "没有可导出的有效片段"}, 400)
+        with CUTSPLIT_LOCK:
+            if CUTSPLIT_JOB and CUTSPLIT_JOB.get("state") == "running":
+                return self.send_json({"ok": False, "error": "已有切镜导出任务正在运行，请等待完成或先取消"}, 409)
+            jid = uuid.uuid4().hex[:8]
+            CUTSPLIT_JOB.clear()
+            CUTSPLIT_JOB.update({
+                "id": jid, "state": "running", "src": str(src), "src_name": src.stem,
+                "done": 0, "total": len(segs), "message": f"准备切分 {len(segs)} 段素材…",
+                "cancel": False, "error": "", "assets": [],
+            })
+
+        def _worker():
+            out_assets = []
+            t0 = time.time()
+            try:
+                base_stem = re.sub(r'[\\/:*?"<>|]+', '_', src.stem)[:40]
+                for k, seg in enumerate(segs, 1):
+                    with CUTSPLIT_LOCK:
+                        if CUTSPLIT_JOB.get("cancel"):
+                            raise RuntimeError("已取消切分")
+                        CUTSPLIT_JOB.update({"done": k - 1, "message": f"正在导出第 {k}/{len(segs)} 段（{seg['start']:.1f}s - {seg['end']:.1f}s）…"})
+                    dur = max(0.25, seg["end"] - seg["start"])
+                    out_name = f"cut_{time.strftime('%Y%m%d_%H%M%S')}_{jid}_{seg['idx']:02d}.mp4"
+                    out_path = INPUTS / out_name
+                    cmd = [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-ss", f"{seg['start']:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
+                        "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", str(out_path),
+                    ]
+                    r = run(cmd, timeout=600)
+                    if not out_path.is_file():
+                        raise RuntimeError(f"第 {k} 段切分失败：" + r.stderr.decode("utf-8", "replace")[-180:])
+                    disp = f"{base_stem}_镜头{seg['idx']:02d}_{seg['start']:.1f}-{seg['end']:.1f}s.mp4"
+                    asset = register_input(out_path, disp, "video", origin="scene_cut")
+                    out_assets.append(asset)
+                    with CUTSPLIT_LOCK:
+                        CUTSPLIT_JOB.update({"done": k, "assets": list(out_assets)})
+                with CUTSPLIT_LOCK:
+                    CUTSPLIT_JOB.update({
+                        "state": "done", "done": len(segs),
+                        "message": f"已导出 {len(out_assets)} 段素材到素材库（用时 {time.time() - t0:.1f} 秒）",
+                        "assets": out_assets,
+                    })
+            except Exception as e:
+                with CUTSPLIT_LOCK:
+                    st_name = "cancelled" if CUTSPLIT_JOB.get("cancel") else "error"
+                    CUTSPLIT_JOB.update({"state": st_name, "error": str(e), "message": str(e), "assets": out_assets})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.send_json({"ok": True, "id": jid, "total": len(segs)})
+
+    def post_api_cuts_split_cancel(self):
+        with CUTSPLIT_LOCK:
+            if CUTSPLIT_JOB and CUTSPLIT_JOB.get("state") == "running":
+                CUTSPLIT_JOB["cancel"] = True
+        return self.send_json({"ok": True})
 
     def post_api_inputs_clear(self):
         """清理素材：把 inputs 里的这份副本挪进工作台自己的回收站，素材库里不再显示。不删文件。"""
@@ -4270,6 +4352,26 @@ class Handler(BaseHTTPRequestHandler):
         if cur:
             _cancel_running_job(cur)
         return self.send_json({"ok": True, "queued": n, "running": bool(cur)})
+
+    def post_api_jobs_move(self):
+        """调整排队中 H3 任务的顺序：top 置顶 / up 上移 / down 下移。"""
+        body = self.read_json()
+        jid = body.get("id")
+        direction = str(body.get("dir") or "up")
+        with QUEUE_LOCK:
+            q_list = list(QUEUE)
+            idx = next((i for i, j in enumerate(q_list) if j["id"] == jid), -1)
+            if idx < 0:
+                return self.send_json({"ok": False, "error": "排队任务不存在或已开始执行"}, 404)
+            if direction == "top" and idx > 0:
+                q_list.insert(0, q_list.pop(idx))
+            elif direction == "up" and idx > 0:
+                q_list[idx - 1], q_list[idx] = q_list[idx], q_list[idx - 1]
+            elif direction == "down" and idx < len(q_list) - 1:
+                q_list[idx + 1], q_list[idx] = q_list[idx], q_list[idx + 1]
+            QUEUE.clear()
+            QUEUE.extend(q_list)
+        return self.send_json({"ok": True})
 
     def post_api_history_star(self):
         body = self.read_json()

@@ -313,11 +313,17 @@ function srcAspect(t = tab) {
   return m && m.width && m.height ? m.width / m.height : 0;
 }
 const ITIERS = [[2, '2MP'], [4, '4MP'], [8, '8MP'], [16, '16MP']];
-const imgSize = (ratio, mp) => {
-  const r = (IRATIOS.find(x => x[0] === ratio) || IRATIOS[1])[1];
-  const w = Math.round(Math.sqrt(mp * 1e6 * r) / 32) * 32, h = Math.round(Math.sqrt(mp * 1e6 / r) / 32) * 32;
+const imgSize = (ratio, mp, customAr = 0) => {
+  const r = customAr > 0
+    ? Math.max(0.25, Math.min(4.0, customAr))
+    : (IRATIOS.find(x => x[0] === ratio) || IRATIOS[1])[1];
+  const w = snap32(Math.sqrt(mp * 1e6 * r)), h = snap32(Math.sqrt(mp * 1e6 / r));
   return [w, h];
 };
+function matchAspect(t = tab) {
+  const rf = ST[t] && ST[t].ratioRef;
+  return rf && rf.width > 0 && rf.height > 0 ? Math.max(0.25, Math.min(4.0, rf.width / rf.height)) : 0;
+}
 const TURBO_FL = { file: 'H3/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors', strength: 1 };
 const TURBO_REF = { file: 'H3/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors', strength: 1 };
 
@@ -418,7 +424,7 @@ const DEF = tab => {
   t.slots.forEach(s => assets[s.key] = []);
   return {
     assets, prompt: '', neg: '', showNeg: false, ckpt: '', preset: t.presets[0].id, loras: [],
-    ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), tier: 4, side: 736, sec: 3, frames: 73,
+    ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), ratioRef: null, tier: 4, side: 736, sec: 3, frames: 73,
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
     ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
@@ -433,6 +439,7 @@ let ST = {};
 let tab = TAB_IDS.includes(localStorage.getItem('h3tela_tab')) ? localStorage.getItem('h3tela_tab') : 'ref';
 let STATUS = { tela: { state: 'stopped' }, gpu: {}, current: null, queue: [] };
 let HIST = [];
+let RESUMES = [];
 let sel = {};                         // 每页当前预览的历史 id
 let view = { ref: 'side', fl: 'result' };
 let filter = 'all';
@@ -594,17 +601,110 @@ function refmodGroups(t = tab) {
     };
   });
 }
+function guideAudioEntries(t = tab) {
+  const s = ST[t];
+  if (!s || !TABS[t].audio || s.audio === 'none') return [];
+  if (t === 'ref' && presetOf(t).id === 'remake') return [];
+  const rm = refmodEntries(t);
+  let vi = rm.filter(x => x.kind === 'video').length;
+  let ai = rm.filter(x => x.kind === 'audio').length;
+  const out = [];
+  for (const key of ['video', 'vids']) {
+    for (const x of (s.assets[key] || [])) {
+      vi++;
+      if (!x.meta || x.meta.audio !== false) {
+        out.push({ label: `Audio ${++ai}`, videoLabel: `Video ${vi}`, videoIdx: vi, audioIdx: ai, name: x.name || '' });
+      }
+    }
+  }
+  return out;
+}
 function tokens(t = tab) {
   const s = ST[t], out = {};
   const rm = refmodEntries(t);
+  const ga = guideAudioEntries(t);
   let pi = rm.filter(x => x.kind === 'image').length;
   let vi = rm.filter(x => x.kind === 'video').length;
-  let ai = rm.filter(x => x.kind === 'audio').length;
+  let ai = rm.filter(x => x.kind === 'audio').length + ga.length;
   for (const sl of TABS[t].slots) {
     out[sl.key] = s.assets[sl.key].map(x => sl.plain ? sl.plain : sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
       : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : `Audio ${++ai}`);
   }
   return out;
+}
+function checkTagRefs(prompts, t = tab) {
+  const valid = new Set();
+  for (const x of refmodEntries(t)) {
+    if (x && x.label) valid.add(x.label);
+  }
+  const ga = guideAudioEntries(t);
+  for (const x of ga) {
+    if (x && x.label) valid.add(x.label);
+  }
+  for (const tk of Object.values(tokens(t)).flat()) {
+    if (/^(Picture|Video|Audio) \d+$/.test(tk)) valid.add(tk);
+  }
+  const missingTags = [];
+  const seenMissing = new Set();
+  const hints = [];
+  const seenHints = new Set();
+  for (const p of (prompts || [])) {
+    if (!p) continue;
+    const re = /<\s*(Picture|Video|Audio)\s+(\d+)\s*>/gi;
+    let m;
+    while ((m = re.exec(p)) !== null) {
+      const kind = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+      const idx = +m[2];
+      const canon = `${kind} ${idx}`;
+      if (!valid.has(canon) && !seenMissing.has(canon)) {
+        seenMissing.add(canon);
+        missingTags.push(`<${canon}>`);
+        if (kind === 'Audio') {
+          const matched = ga.find(g => g.videoIdx === idx && g.audioIdx !== idx);
+          if (matched) {
+            const h = `提示：无音轨的视频或 RefMod 不占 <Audio> 编号，因此 <${matched.videoLabel}> 的原声在 tela 里的真实标签是 <${matched.label}>（不是 <Audio ${idx}>）`;
+            if (!seenHints.has(h)) { seenHints.add(h); hints.push(h); }
+          }
+        }
+      }
+    }
+  }
+  const badRefmods = [];
+  const haveRefmods = new Set((Array.isArray(REFMODS) ? REFMODS : []).map(x => x && x.name).filter(Boolean));
+  for (const rm of ((ST[t] && ST[t].refmods) || [])) {
+    if (!rm || !rm.name) {
+      if (!badRefmods.includes('存在未选择文件的 RefMod 槽位')) badRefmods.push('存在未选择文件的 RefMod 槽位');
+    } else if ((Array.isArray(REFMODS) && REFMODS.length > 0 || isNew()) && !haveRefmods.has(rm.name)) {
+      const msg = `RefMod「${rm.name}」不存在`;
+      if (!badRefmods.includes(msg)) badRefmods.push(msg);
+    }
+  }
+  const byKind = { Picture: [], Video: [], Audio: [] };
+  for (const v of valid) {
+    const [k, n] = v.split(' ');
+    if (byKind[k]) byKind[k].push(+n);
+  }
+  const availParts = [];
+  for (const k of ['Picture', 'Video', 'Audio']) {
+    const nums = byKind[k].sort((a, b) => a - b);
+    if (nums.length === 1) availParts.push(`<${k} ${nums[0]}>`);
+    else if (nums.length > 1) availParts.push(`<${k} ${nums[0]}..${nums[nums.length - 1]}>`);
+  }
+  return { missingTags, badRefmods, hints, availSummary: availParts.length ? availParts.join('、') : '无' };
+}
+async function confirmTagRefs(prompts, t = tab) {
+  const { missingTags, badRefmods, hints, availSummary } = checkTagRefs(prompts, t);
+  if (!missingTags.length && !badRefmods.length) return true;
+  const lines = [];
+  if (missingTags.length) lines.push(`提示词中引用了不存在的标签：${missingTags.join('、')}`);
+  if (badRefmods.length) lines.push(...badRefmods);
+  if (hints.length) lines.push(...hints);
+  lines.push(`当前可用标签：${availSummary}`);
+  return await askBox('检测到不存在的标签或 RefMod 引用', {
+    sub: lines.join('\n'),
+    ok: '仍然生成',
+    cancel: '回去修改',
+  });
 }
 const guideOf = (t = tab) => (ST[t].assets.video || [])[0];
 function trimOf(v) {
@@ -985,7 +1085,7 @@ function renderComposerBar() {
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
   const rlP = !t.image && !(tab === 'ref' && MDM) ? parseRelayPrompt(s.prompt || '') : null;
   const durS = mdP ? mdP.len : (rlP && rlP.segs.length ? rlP.netFrames / FPS : (g ? cutLen(g) : s.sec));
-  const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio;
+  const ratio = s.ratio === 'match' && s.ratioRef ? '同素材比例' : (s.ratio === 'auto' ? '跟随素材' : s.ratio);
   const pic = t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
   const rlOn = !!(rlP && rlP.segs.length);
@@ -1000,7 +1100,8 @@ function renderComposerBar() {
     const icn = x.startsWith('V') ? 'video' : x.startsWith('A') ? 'music' : 'image';
     return `<button class="tok ${idx !== null && tab === 'ref' ? (hasLook(lk) ? 'looked' : 'nolook') : ''}" data-ins="&lt;${x}&gt;" ${idx !== null && tab === 'ref' ? `data-look="${idx}"` : ''} title="${idx !== null && tab === 'ref' ? (hasLook(lk) ? '已填：' + esc(lookLine(lk)) + ' · 点一下修改' : '点一下设置这张图是「人物外貌」还是「场景/背景图」（第 1 张也可以设为场景图）') : `在光标处插入 &lt;${x}&gt;`}">${ic(icn, 's')}${x}${idx !== null && tab === 'ref' ? '<i class="lk"></i>' : ''}</button>`;
   }).join('');
-  $('#compBar').innerHTML = `<div class="tools">` + rmBtns + assetBtns +
+  const gaBtns = guideAudioEntries().map(g => `<button class="tok" data-ins="&lt;${g.label}&gt;" title="来自 &lt;${g.videoLabel}&gt; 的原声：在光标处插入 &lt;${g.label}&gt;">${ic('music', 's')}${g.label}<small>· 原声</small></button>`).join('');
+  $('#compBar').innerHTML = `<div class="tools">` + rmBtns + assetBtns + gaBtns +
     (t.dialogue ? `<button class="tok plain" data-dlg="1">${ic('mic', 's')}台词</button>` : '') +
     (!t.image && !(tab === 'ref' && MDM) ? `<button class="tok plain ${rlP && rlP.segs.length ? 'rl-on' : ''}" data-relayopen="1" title="打开「长片接力」编辑器：选择每段时长、重叠帧数并插入到提示词，自动分段接力生成">${ic('frames', 's')}长片接力${rlP && rlP.segs.length ? ` (${rlP.segs.length})` : ''}</button>` : '') +
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
@@ -1140,6 +1241,9 @@ function atItems() {
     const t = tk[sl.key][i], tag = /^(Picture|Video|Audio)/.test(t) ? `<${t}>` : t;
     out.push({ tag, label: /^</.test(tag) ? tag.slice(1, -1) : tag, name: x.name || '', kind: x.kind, thumb: x.kind === 'audio' ? '' : (x.poster || (x.kind === 'image' ? x.path : '')), slot: sl.label });
   });
+  for (const g of guideAudioEntries()) {
+    out.push({ tag: `<${g.label}>`, label: g.label, name: `${g.videoLabel} 原声` + (g.name ? ` · ${g.name}` : ''), kind: 'audio', thumb: '', slot: '原片声音' });
+  }
   return out;
 }
 function atClose() { _at = null; const el = $('#atPop'); if (el) el.remove(); }
@@ -1302,10 +1406,13 @@ function rangeFill(el) { const p = (el.value - el.min) / (el.max - el.min) * 100
 function ratioIcon(w, h) { const m = 18, k = m / Math.max(w, h); return `<i style="width:${Math.round(w * k)}px;height:${Math.round(h * k)}px"></i>`; }
 function currentSize(t = tab) {
   const s = ST[t], T = TABS[t];
-  if (T.image) { const [w, h] = imgSize(s.ratio, s.tier); return { size: `${w}x${h}`, label: `${w} × ${h}` }; }
+  const mar = s.ratio === 'match' ? matchAspect(t) : 0;
+  if (T.image) { const [w, h] = imgSize(s.ratio, s.tier, mar); return { size: `${w}x${h}`, label: `${w} × ${h}` }; }
   const side = sideOf(t);
   let ar;
-  if (s.ratio === 'auto') {
+  if (s.ratio === 'match' && mar > 0) {
+    ar = mar;
+  } else if (s.ratio === 'auto') {
     ar = srcAspect(t);
     if (!ar) return T.ratioAuto === 'omit' ? { size: null, label: '跟随首帧比例' }
       : { size: `${(side * side * 16 / 9 / 1e6).toFixed(2)}mp`, label: `短边约 ${side}，跟随素材比例` };
@@ -1340,8 +1447,11 @@ function renderInspector() {
   const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
     : VRATIOS.map(([k, w, hh]) => [k, w, hh]);
   const autoBtn = !T.image && T.ratioAuto ? `<button class="ratio auto ${s.ratio === 'auto' ? 'on' : ''}" data-ratio="auto">${ratioIcon(14, 14)}${T.ratioAutoName}</button>` : '';
+  const matchHtml = s.ratio === 'match' && s.ratioRef
+    ? `<div class="lora ratio-ref-card" style="margin-top:6px"><div class="lora-top"><b id="pickRatioSrc" title="${esc(s.ratioRef.name)} · 点击换一张">${esc(s.ratioRef.name)}</b><span class="fixed">${s.ratioRef.width}×${s.ratioRef.height}</span><button class="mini-x" id="clearRatioSrc" title="取消匹配比例">${ic('x', 's')}</button></div></div>`
+    : `<button class="addrow" id="pickRatioSrc" style="margin-top:6px">${ic('image', 's')}按图片 / 视频匹配比例…</button>`;
   h += `<div class="f"><div class="lb">比例<span class="val num">${currentSize().label}</span></div>
-    <div class="ratios" style="grid-template-columns:repeat(${ratios.length + (autoBtn ? 1 : 0)},1fr)">${autoBtn}${ratios.map(([k, w, hh]) => `<button class="ratio ${s.ratio === k ? 'on' : ''}" data-ratio="${k}">${ratioIcon(w, hh)}${k}</button>`).join('')}</div></div>`;
+    <div class="ratios" style="grid-template-columns:repeat(${ratios.length + (autoBtn ? 1 : 0)},1fr)">${autoBtn}${ratios.map(([k, w, hh]) => `<button class="ratio ${s.ratio === k ? 'on' : ''}" data-ratio="${k}">${ratioIcon(w, hh)}${k}</button>`).join('')}</div>${matchHtml}</div>`;
   if (!T.image) h += `<div class="f"><div class="lb">分辨率<span class="val">短边 ${sideOf()}</span></div><div class="seg sides">${SIDES.map(v => `<button data-side="${v}" class="${sideOf() === v ? 'on' : ''}">${v}</button>`).join('')}</div>
       ${sideOf() > 736 ? `<div class="hint">短边超过 736 更吃显存，时间也明显变长。</div>` : ''}</div>`;
   if (T.image) {
@@ -1400,7 +1510,7 @@ function bindInspector() {
   box.addEventListener('click', e => {
     const pk = e.target.closest('[data-pika]');
     if (pk) { setPika(!S().pika); save(); renderInspector(); renderComposerBar(); return; }
-    const s = S(), b = e.target.closest('button, [data-lpick], [data-ppick]'); if (!b) return;
+    const s = S(), b = e.target.closest('button, [data-lpick], [data-ppick], #pickRatioSrc'); if (!b) return;
     const d = b.dataset;
     if (b.id === 'pkCkpt') return pickCkpt(b);
     if (b.id === 'blurPv') return previewBlur();
@@ -1420,6 +1530,8 @@ function bindInspector() {
     else if (b.id === 'inpFF') inpOf(s).facefix = !inpOf(s).facefix;
     else if (b.id === 'autoFix') s.autoFix = !s.autoFix;
     else if (d.ratio) s.ratio = d.ratio;
+    else if (b.id === 'pickRatioSrc') { openRatioSrcPicker(); return; }
+    else if (b.id === 'clearRatioSrc') { const T = TABS[tab]; s.ratio = T.image ? '3:4' : (T.ratioAuto ? 'auto' : '16:9'); s.ratioRef = null; }
     else if (d.tier) s.tier = +d.tier;
     else if (d.side) s.side = +d.side;
     else if (d.cnt) s.count = clamp(s.count + +d.cnt, 1, 12);
@@ -1432,7 +1544,7 @@ function bindInspector() {
     else if (b.id === 'winT') s.winOn = !s.winOn;
     else return;
     if (d.preset || d.rdel !== undefined || d.rcopy !== undefined) renderAssets();
-    save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || d.inp !== undefined) renderAssets();
+    save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || d.inp !== undefined || b.id === 'clearRatioSrc') renderAssets();
   });
   // 时长滑块松手后刷新提示：超过显存一次能生成的长度、又没开分窗口时提醒一下（拖动中不重画，免得滑块被打断）
   box.addEventListener('change', e => { if (e.target.id !== 'durR') return; renderInspector(); renderComposerBar(); tipWin(); });
@@ -1934,6 +2046,7 @@ async function submit() {
     const rl = parseRelayPrompt(S().prompt || '');
     if (rl.segs.length) return runRelay(rl);
   }
+  if (!(await confirmTagRefs([S().prompt || '']))) return;
   armSound();
   let jobs;
   try { jobs = buildJobs(); } catch (e) { return toast(e.message, 'err'); }
@@ -2041,6 +2154,7 @@ function renderStatus() {
   const curId = cur ? cur.id : null;
   if (curId !== lastCur) {
     const fin = lastCur; lastCur = curId;
+    loadResumes();
     loadHist().then(() => {
       const h = fin && hItem(fin);
       if (!h) return;
@@ -2059,7 +2173,7 @@ function renderStatus() {
   if (MDM && sig !== MDM.sig) { MDM.sig = sig; renderMdStrip(); }
   else if (!MDM && RL.cid && sig !== RL.sig) { RL.sig = sig; renderMdStrip(); }
 }
-const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : '') + (t.async_preview ? 'p' : '') + (t.refmod_present ? 'r' : ''); };
+const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : '') + (t.async_preview ? 'p' : '') + (t.refmod_present ? 'r' : '') + (t.window_checkpoint ? 'w' : ''); };
 async function poll() {
   try {
     const was = capsKey(); STATUS = await api('/api/status'); renderStatus();
@@ -2112,6 +2226,45 @@ function statusMenu() {
 
 // ================================================================== 底部历史
 async function loadHist() { const r = await api('/api/history'); HIST = r.items || []; renderDock(true); }
+async function loadResumes() {
+  try {
+    const r = await api('/api/resumes');
+    RESUMES = r.items || [];
+    renderResumeStrip();
+  } catch (_) {}
+}
+function renderResumeStrip() {
+  const el = $('#resumeStrip'); if (!el) return;
+  if (!RESUMES.length) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  el.classList.remove('hidden');
+  el.innerHTML = RESUMES.map(it => {
+    const prog = it.phase === 'joint'
+      ? `联合融合第 ${it.done_step || 0}/${it.total_step || '?'} 步`
+      : `已完成 ${it.done_win || 0}/${it.total_win || '?'} 个窗口`;
+    const durTxt = it.frames ? `${(it.frames / FPS).toFixed(1)}s` : '';
+    const tabName = (TABS[it.tab] && TABS[it.tab].short) || it.tab || '视频';
+    return `<div class="mds-h" style="gap:8px;flex-wrap:wrap">
+      ${ic('frames', 's')}
+      <b>可接续任务</b>
+      <span class="mds-t">${esc(tabName)} · ${esc(durTxt)} · ${esc(it.size || '')} · ${esc(prog)} · ${esc((it.prompt || '').replace(/\s+/g, ' ').slice(0, 36))}</span>
+      <span class="grow"></span>
+      <button class="mds-go" data-rsgo="${esc(it.id)}">继续生成</button>
+      <button class="link" data-rsdel="${esc(it.id)}" title="删除这个断点记录及缓存文件">丢弃断点</button>
+    </div>`;
+  }).join('');
+  el.querySelectorAll('[data-rsgo]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    const r = await api('/api/resumes/continue', { id: b.dataset.rsgo }).catch(e => ({ ok: false, error: e.message }));
+    if (!r.ok) { b.disabled = false; return toast(r.error || '续传失败', 'err'); }
+    toast('已加入队列，将跳过已完成窗口继续生成', 'info', 4000);
+    await loadResumes();
+    poll();
+  });
+  el.querySelectorAll('[data-rsdel]').forEach(b => b.onclick = async () => {
+    const r = await api('/api/resumes/delete', { id: b.dataset.rsdel }).catch(() => ({ ok: false }));
+    if (r.ok) { toast('已丢弃断点缓存'); await loadResumes(); }
+  });
+}
 let _dockSig = '';
 let pickMode = false;                  // 历史栏多选
 const picked = new Set();
@@ -2625,6 +2778,7 @@ async function init() {
   addEventListener('resize', () => { moveInd(); if (sheetKey) placeSheet(); });
   document.fonts && document.fonts.ready.then(moveInd);
   await loadHist();
+  await loadResumes();
   switchTab(tab);
   updBoot();
   poll(); setInterval(poll, 1000);
@@ -3014,6 +3168,7 @@ function relayCard(anchor) {
     for (const g of refmodGroups()) out.push([g.tag, g.chipText]);
     const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video|Audio)/.test(x));
     for (const t of tk) out.push([`<${t}>`, `<${t}>`]);
+    for (const g of guideAudioEntries()) out.push([`<${g.label}>`, `<${g.label}>`]);
     return out;
   };
   const ovInfo = ov => (RELAY_OV.find(x => x[0] === ov) || RELAY_OV[0]);
@@ -3148,6 +3303,7 @@ function renderRelayStrip(el) {
 
 async function runRelay(rl) {
   if (rl.errors.length) return toast(rl.errors[0], 'err', 5000);
+  if (!(await confirmTagRefs(rl.segs.map(sg => sg.prompt || '')))) return;
   if (rl.segs.some((sg, i) => i > 0 && [5, 22, 39].includes(sg.overlap)) && !isNew()) {
     return toast('当前 tela 版本不支持 5/22/39 帧遮罩接力，请改选「尾帧 (1帧)」或更新 tela', 'err', 6000);
   }
@@ -3235,6 +3391,7 @@ async function runShotMd() {
   if (mine && !(await askBox('这个分镜 md 还有任务没跑完', { sub: `还有 ${mine} 块在生成或排队。再点一次会把勾选的块重新排一遍。`, ok: '再排一遍', cancel: '不排了' }))) return;
   if (!rows.length) return toast('没有能跑的分镜块：看一下上面标红的块缺什么', 'err', 5000);
   const empty = rows.find(p => !p.b.pass && !p.b.prompt.trim()); if (empty) return toast(`分镜 ${empty.b.n} 的提示词是空的`, 'err');
+  if (!(await confirmTagRefs(rows.filter(p => !p.b.pass).map(p => p.b.prompt || '')))) return;
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。换一个带 pruned 的。`, 'err', 7000);
   try {
@@ -3314,6 +3471,52 @@ const PREP_MODES = [
   { id: 'seg_pose', name: '3 · 人像分割涂色 + 全身姿态骨架', desc: '类似 Full-Body 示例：红发/绿脸/蓝身语义色块 + 全身骨架、手部与嘴型关键点。' },
   { id: 'pose_only', name: '4 · 纯黑底全身姿态骨架', desc: '黑底彩色骨骼与面部/手部关键点，可直接配合 ControlNet 使用。' },
 ];
+function openRatioSrcPicker() {
+  const s = S();
+  const seen = new Set(), curList = [];
+  for (const k of ['pics', 'video', 'vids', 'first', 'last']) {
+    for (const x of (s.assets && s.assets[k]) || []) {
+      if (!x || !x.path || seen.has(x.path)) continue;
+      const m = x.meta || {};
+      if (m.width > 0 && m.height > 0 && (x.kind === 'image' || x.kind === 'video')) {
+        seen.add(x.path);
+        curList.push({ path: x.path, name: x.name || baseName(x.path), kind: x.kind, poster: x.poster || '', width: +m.width, height: +m.height });
+      }
+    }
+  }
+  const el = document.createElement('div');
+  el.className = 'ask';
+  el.innerHTML = `<div class="ask-box" style="width:min(560px,calc(100vw - 32px))" role="dialog" aria-modal="true">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+      <h3 style="margin:0">选择图片或视频以匹配画面比例</h3>
+      <button class="gbtn" id="rsrcClose" style="height:28px;padding:0 10px">关闭</button>
+    </div>
+    <p class="ask-sub" style="margin-bottom:10px">仅读取当前已添加素材的宽高比（不含 RefMod），输出分辨率会自动对齐到 32 的倍数。</p>
+    <div id="rsrcBody" style="max-height:56vh;overflow:auto;display:flex;flex-direction:column;gap:8px"></div>
+  </div>`;
+  document.body.appendChild(el);
+  const close = () => el.remove();
+  el.addEventListener('click', e => { if (e.target === el) close(); });
+  $('#rsrcClose', el).onclick = close;
+
+  const rowsHtml = curList.map((it, idx) => {
+    const thumb = it.kind === 'image' || it.poster ? `<img src="${fileUrl(it.poster || it.path)}" style="width:36px;height:36px;object-fit:cover;border-radius:6px;flex:none">` : `<span style="width:36px;height:36px;display:grid;place-items:center">${ic('video')}</span>`;
+    return `<button class="acard" data-rpick="${idx}" style="width:100%;text-align:left;cursor:pointer">${thumb}<div class="t"><b>${esc(it.name)}</b><span>${it.kind === 'video' ? '视频' : '图片'} · ${it.width}×${it.height}</span></div></button>`;
+  }).join('');
+  $('#rsrcBody', el).innerHTML = rowsHtml || '<div class="hint">当前还没有添加图片或视频素材，请先在左侧添加参考图或参考视频。</div>';
+  el.querySelectorAll('[data-rpick]').forEach(btn => {
+    btn.onclick = () => {
+      const it = curList[+btn.dataset.rpick];
+      if (!it) return;
+      s.ratio = 'match';
+      s.ratioRef = { path: it.path, name: it.name, kind: it.kind, width: it.width, height: it.height };
+      save(); renderInspector(); renderComposerBar(); renderAssets();
+      toast(`已匹配「${it.name}」比例（${it.width}×${it.height}）`, 'ok');
+      close();
+    };
+  });
+}
+
 let _prepCfg = {
   mode: 'face_blur_landmarks', blur_level: '3', blur_hair: true, mask_alpha: 0.78,
   draw_brow_line: true, draw_face_dots: true, draw_hands: true, device: 'auto', start: '', end: '', t_sec: 0,

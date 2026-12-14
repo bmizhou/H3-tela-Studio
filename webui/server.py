@@ -7,6 +7,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import socket
@@ -40,6 +41,7 @@ for d in (DATA, INPUTS, OUTPUTS, CACHE):
 SETTINGS_FILE = DATA / "settings.json"
 HISTORY_FILE = DATA / "history.json"
 INDEX_FILE = DATA / "inputs.json"
+RESUME_FILE = DATA / "window_resume.json"
 NOFLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 # 完整包自带 ffmpeg 时放在 ffmpeg 文件夹里；没有就用系统里装的
@@ -603,7 +605,8 @@ def tela_caps():
         key = (str(exe), st.st_mtime, st.st_size)
     except OSError:
         return {"legacy_flag": False, "multi_audio": False, "new": False,
-                "async_preview": False, "refmod_present": False, "allow_local_paths": False}
+                "async_preview": False, "refmod_present": False, "allow_local_paths": False,
+                "window_checkpoint": False}
     if key not in _TELA_CAPS:
         blob = b""
         for n in (exe.name, "tela.dll", "h3.dll"):
@@ -619,6 +622,7 @@ def tela_caps():
             "async_preview": b"/preview" in blob and b"/cancel" in blob,
             "refmod_present": b"refmod-present" in blob,
             "allow_local_paths": b"allow-local-paths" in blob,
+            "window_checkpoint": b"window-checkpoint" in blob,
         }
     return _TELA_CAPS[key]
 
@@ -1138,7 +1142,8 @@ def _infer_refmod_tensor_kind(hdr, key, fallback="image"):
 def _parse_refmod_info(f: Path):
     kb = round(f.stat().st_size / 1024)
     hdr = st_header(f) or {}
-    raw_meta = (hdr.get("__metadata__") or {}).get("refmod_meta")
+    hdr_meta = hdr.get("__metadata__") or {}
+    raw_meta = hdr_meta.get("refmod_meta") or hdr_meta.get("audio_refmod_meta")
     meta = {}
     if isinstance(raw_meta, str) and raw_meta.strip():
         try:
@@ -1478,6 +1483,8 @@ class TelaServe:
         self.log.append(line)
         self.log_seq += 1
         log(line, "tela")
+        if "window_ckpt" in line:
+            _handle_window_ckpt_log(line)
 
     def _reader(self, proc):
         buf = b""
@@ -1783,6 +1790,116 @@ RELAYS = {}          # 一次长片接力的各段成片：{relay_id: {段序号
 PREPROCESS_LOCK = threading.Lock()
 PREPROCESS_JOB = {}
 PREPROCESS_DL = {}
+RESUME_LOCK = threading.Lock()
+
+
+def _load_resumes_unlocked():
+    try:
+        if RESUME_FILE.is_file():
+            data = json.loads(RESUME_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict) and x.get("id")]
+    except Exception:
+        pass
+    return []
+
+
+def _save_resumes_unlocked(items):
+    RESUME_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RESUME_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, RESUME_FILE)
+
+
+def upsert_resume(rec):
+    with RESUME_LOCK:
+        items = [x for x in _load_resumes_unlocked() if x.get("id") != rec.get("id")]
+        items.insert(0, rec)
+        _save_resumes_unlocked(items[:20])
+
+
+def remove_resume(rid, unlink_file=True):
+    if not rid:
+        return False
+    removed = None
+    with RESUME_LOCK:
+        items = _load_resumes_unlocked()
+        kept = []
+        for x in items:
+            if x.get("id") == rid:
+                removed = x
+            else:
+                kept.append(x)
+        if removed is not None:
+            _save_resumes_unlocked(kept)
+    if unlink_file and removed and removed.get("ckpt_path"):
+        try:
+            Path(removed["ckpt_path"]).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return removed is not None
+
+
+def _note_window_ckpt(rid, phase, done_n, total_n):
+    if not rid:
+        return
+    with RESUME_LOCK:
+        items = _load_resumes_unlocked()
+        changed = False
+        for x in items:
+            if x.get("id") == rid:
+                x["phase"] = phase
+                if phase == "seq":
+                    x["done_win"] = done_n
+                    x["total_win"] = total_n
+                else:
+                    x["done_step"] = done_n
+                    x["total_step"] = total_n
+                x["updated_at"] = time.time()
+                changed = True
+                break
+        if changed:
+            _save_resumes_unlocked(items)
+
+
+def _handle_window_ckpt_log(line):
+    cur = CURRENT.get("job")
+    if not cur or not cur.get("resume_id"):
+        return
+    m = re.search(r"window_ckpt\s+phase=seq\s+saved_window=(\d+)/(\d+)", line)
+    if m:
+        _note_window_ckpt(cur["resume_id"], "seq", int(m.group(1)), int(m.group(2)))
+        return
+    m = re.search(r"window_ckpt\s+phase=joint\s+saved_step=(\d+)/(\d+)", line)
+    if m:
+        _note_window_ckpt(cur["resume_id"], "joint", int(m.group(1)), int(m.group(2)))
+
+
+def list_resumes():
+    active_rids = set()
+    cur = CURRENT.get("job")
+    if cur and cur.get("resume_id"):
+        active_rids.add(cur["resume_id"])
+    with QUEUE_LOCK:
+        for j in QUEUE:
+            if j.get("resume_id"):
+                active_rids.add(j["resume_id"])
+    with RESUME_LOCK:
+        items = _load_resumes_unlocked()
+        kept = []
+        valid = []
+        changed = False
+        for x in items:
+            ck = Path(x.get("ckpt_path") or "")
+            if x.get("id") in active_rids or ck.is_file():
+                kept.append(x)
+                if x.get("id") not in active_rids and ck.is_file():
+                    valid.append(x)
+            else:
+                changed = True
+        if changed:
+            _save_resumes_unlocked(kept)
+    return valid
 
 
 def merge_videos(files, out):
@@ -2637,13 +2754,58 @@ def run_job(job):
             log(f"开了长视频分窗口：tela 分窗口时不支持 CFG 大于 1，已把 CFG {req.get('cfg')} 改成 1")
         req["cfg"] = 1
         req.pop("prompt_neg", None)
+    caps = tela_caps()
+    resume_id = None
+    if windowed and caps.get("window_checkpoint"):
+        try:
+            seed_val = int(req.get("seed")) if req.get("seed") not in (None, "") else -1
+        except (TypeError, ValueError):
+            seed_val = -1
+        if seed_val < 0:
+            seed_val = random.randint(1, 2 ** 31 - 1)
+        req["seed"] = seed_val
+        resume_id = str(job.get("resume_id") or job["id"])
+        job["resume_id"] = resume_id
+        opts_now = [o for o in (req.get("options") or [])]
+        existing_ckpt = next((str(o).split("=", 1)[1] for o in opts_now if str(o).startswith("window-checkpoint=")), "")
+        ckpt_path = Path(existing_ckpt) if existing_ckpt else (CACHE / f"win_ckpt_{resume_id[:10]}.bin")
+        opts_now = [o for o in opts_now if not str(o).startswith("window-checkpoint=")]
+        opts_now.append(f"window-checkpoint={ascii_path(ckpt_path)}")
+        req["options"] = opts_now
+        req_spec = json.loads(json.dumps(job["request"]))
+        req_spec["seed"] = seed_val
+        req_spec["cfg"] = 1
+        req_spec.pop("prompt_neg", None)
+        spec_opts = [o for o in (req_spec.get("options") or []) if not str(o).startswith("window-checkpoint=")]
+        spec_opts.append(f"window-checkpoint={ascii_path(ckpt_path)}")
+        req_spec["options"] = spec_opts
+        upsert_resume({
+            "id": resume_id,
+            "tab": job["tab"],
+            "prompt": (job["request"].get("prompt") or "")[:120],
+            "frames": int(req.get("frames") or 0),
+            "size": req.get("size") or "跟随素材",
+            "ckpt_path": str(ckpt_path),
+            "phase": job.get("_resume_phase") or "seq",
+            "done_win": int(job.get("_resume_done_win") or 0),
+            "total_win": int(job.get("_resume_total_win") or 0),
+            "done_step": int(job.get("_resume_done_step") or 0),
+            "total_step": int(job.get("_resume_total_step") or 0),
+            "updated_at": time.time(),
+            "job_spec": {
+                "tab": job["tab"], "request": req_spec, "trim": job.get("trim"), "cut": job.get("cut"),
+                "expand": bool(job.get("expand")), "looks": job.get("looks"), "profile": prof,
+                "form": job.get("form"), "thumb": job.get("thumb"), "inpaint": job.get("inpaint"),
+                "autofix": bool(job.get("autofix")), "refmods": job.get("refmods") or [],
+                "blur": job.get("blur"),
+            },
+        })
     ch = job.get("chain") or {}
     job["stage"] = "编码"
     job["render_started"] = time.time()
     job["log_start"] = TELA.log_seq
     ext = ".png" if job["tab"] == "img" else ".mp4"
     out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}{ext}"
-    caps = tela_caps()
     async_tmp = CACHE / f"tela_out_{job['id'][:10]}{ext}" if (ext == ".mp4" and caps.get("async_preview") and caps.get("allow_local_paths")) else None
     if async_tmp is not None:
         async_tmp.unlink(missing_ok=True)
@@ -2694,6 +2856,8 @@ def run_job(job):
     job["out"] = str(out)
     job["out_meta"] = probe(out)
     job["poster"] = make_poster(out, "image" if ext == ".png" else "video")
+    if resume_id:
+        remove_resume(resume_id, unlink_file=True)
 
 
 def _extract_tela_err(res, default="tela 返回失败"):
@@ -2986,6 +3150,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
         if path == "/api/update":
             return self.send_json(UPDATER.snapshot())
+        if path == "/api/resumes":
+            return self.send_json({"ok": True, "items": [
+                {k: v for k, v in it.items() if k != "job_spec"} for it in list_resumes()
+            ]})
         if path == "/api/preprocess/status":
             import video_preprocess
             with PREPROCESS_LOCK:
@@ -3075,6 +3243,7 @@ class Handler(BaseHTTPRequestHandler):
                      "async_preview": tela_caps()["async_preview"],
                      "refmod_present": tela_caps()["refmod_present"],
                      "allow_local_paths": tela_caps()["allow_local_paths"],
+                     "window_checkpoint": tela_caps()["window_checkpoint"],
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
@@ -3253,18 +3422,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "有任务正在运行"}, 409)
         return self.send_json(TELA.post("/free", {}, timeout=60))
 
-    def post_api_jobs(self):
-        body = self.read_json()
+    def _enqueue_job_body(self, body, resume_id=None, resume_meta=None):
         tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
         if tab not in ("ref", "fl", "t2v", "img"):
-            return self.send_json({"ok": False, "error": "未知页面"}, 400)
+            return None, ("未知页面", 400)
         if not (req.get("prompt") or "").strip():
-            return self.send_json({"ok": False, "error": "提示词不能为空"}, 400)
+            return None, ("提示词不能为空", 400)
         if not prof.get("checkpoint") or not Path(prof["checkpoint"]).is_file():
-            return self.send_json({"ok": False, "error": "主模型文件不存在"}, 400)
+            return None, ("主模型文件不存在", 400)
         for p in list(req.get("refs") or []) + [req.get("first_frame"), req.get("last_frame")]:
             if p and not Path(ref_base(p)).is_file():
-                return self.send_json({"ok": False, "error": f"素材不存在：{Path(ref_base(p)).name}"}, 400)
+                return None, (f"素材不存在：{Path(ref_base(p)).name}", 400)
         job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
                "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
@@ -3274,12 +3442,45 @@ class Handler(BaseHTTPRequestHandler):
                "autofix": bool(body.get("autofix")),
                "refmods": [x for x in (body.get("refmods") or []) if isinstance(x, dict) and x.get("name")][:8],
                "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None}
+        if resume_id:
+            job["resume_id"] = resume_id
+        if resume_meta:
+            job["_resume_phase"] = resume_meta.get("phase") or "seq"
+            job["_resume_done_win"] = int(resume_meta.get("done_win") or 0)
+            job["_resume_total_win"] = int(resume_meta.get("total_win") or 0)
+            job["_resume_done_step"] = int(resume_meta.get("done_step") or 0)
+            job["_resume_total_step"] = int(resume_meta.get("total_step") or 0)
         with QUEUE_LOCK:
             QUEUE.append(job)
             QUEUE_LOCK.notify()
             n = len(QUEUE) + (1 if CURRENT["job"] else 0)
         log(f"收到任务 {job['id'][:6]}" + (f"，排在第 {n} 个" if n > 1 else ""))
-        return self.send_json({"ok": True, "id": job["id"]})
+        return job["id"], None
+
+    def post_api_jobs(self):
+        jid, err = self._enqueue_job_body(self.read_json())
+        if err:
+            return self.send_json({"ok": False, "error": err[0]}, err[1])
+        return self.send_json({"ok": True, "id": jid})
+
+    def post_api_resumes_continue(self):
+        rid = str(self.read_json().get("id") or "")
+        rec = next((x for x in list_resumes() if x.get("id") == rid), None)
+        if not rec:
+            return self.send_json({"ok": False, "error": "断点记录不存在或缓存文件已清理"}, 404)
+        spec = rec.get("job_spec")
+        if not isinstance(spec, dict):
+            return self.send_json({"ok": False, "error": "断点记录不完整，无法续传"}, 400)
+        jid, err = self._enqueue_job_body(spec, resume_id=rid, resume_meta=rec)
+        if err:
+            return self.send_json({"ok": False, "error": err[0]}, err[1])
+        log(f"断点续传：{rid[:6]} -> 任务 {jid[:6]}")
+        return self.send_json({"ok": True, "id": jid})
+
+    def post_api_resumes_delete(self):
+        rid = str(self.read_json().get("id") or "")
+        removed = remove_resume(rid, unlink_file=True)
+        return self.send_json({"ok": True, "removed": removed})
 
     def post_api_blur_preview(self):
         """预览：参考视频的这一段做完脸部模糊是什么样，哪些时间段没找到脸。"""

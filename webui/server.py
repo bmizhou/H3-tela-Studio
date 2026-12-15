@@ -72,6 +72,7 @@ DEFAULT_SETTINGS = {
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
+    "window_blend": "auto",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)
 }
 
 
@@ -2075,7 +2076,7 @@ def stage_from_log(lines, prev):
             stage = "收尾"
         elif low.startswith("decode") or ("video_vae loaded" in low and stage == "采样") or "vae_decode" in low:
             stage = "解码"
-        elif "window_step" in low or "sampl" in low or re.search(r"\bstep[\s=]+\d+", low):
+        elif "window_step" in low or "window_substep" in low or "window_resume" in low or "sampl" in low or re.search(r"\bstep[\s=]+\d+", low):
             stage = "采样"
         elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low or low.startswith("refmod "):
             stage = "编码" if stage in ("准备", "编码") else stage
@@ -2083,18 +2084,76 @@ def stage_from_log(lines, prev):
 
 
 def win_from_log(lines, prev=None):
-    """分窗口生成时 tela 打的日志，两种跑法：
-      phase=seq   一个窗口接一个窗口跑：window_step phase=seq window=2/3 step=1/6 ms=…
-      phase=joint 所有窗口一起，每一步同时推进：window_step phase=joint step=3/6 windows=4 ms=…
-    context_window … windows=4 … seq_steps=k/S：前 k 步一个窗口一个窗口跑，后面的步数所有窗口一起跑。
-    返回 {n 窗口数, steps 步数, phase, w 正在跑的窗口(joint 为 0), s 这一段跑完的步数, frac 采样完成比例, unit_ms 一份活的耗时}；没分窗口返回 None。
-    进度按「窗口×步」计：seq 一行算 1 份，joint 一行算 n 份，总共 n×steps 份。"""
+    """分窗口生成时 tela 打的日志，支持：
+      context_window … windows=N … blend=auto|pin|average … seq_steps=k/S
+      window_resume  phase=seq skipped_windows=k/N | phase=seq skipped_all windows=N | phase=joint skipped_steps=k/S
+      window_substep phase=joint step=s/S [sub=a/b] window=k/N ms=…（每扫完一个窗口实时打点）
+      window_step    phase=seq window=k/N step=s/S ms=… | phase=joint step=s/S windows=N ms=…
+    返回 {n, steps, seq, blend, phase, w, s, step_done, done, total, frac, unit_ms, resumed}；没分窗口返回 None。"""
     w = dict(prev) if prev else None
     for line in lines:
-        m = re.search(r"context_window\b.*?\bwindows=(\d+)(?:.*?\bseq_steps=(\d+)/(\d+))?", line)
+        m = re.search(r"context_window\b.*?\bwindows=(\d+)", line)
         if m:
             n = int(m.group(1))
-            w = {"n": n, "steps": int(m.group(3) or 0), "seq": int(m.group(2) or 0), "phase": "", "w": 0, "s": 0, "frac": 0.0, "unit_ms": 0}
+            sq = re.search(r"\bseq_steps=(\d+)/(\d+)", line)
+            bl = re.search(r"\bblend=([a-zA-Z0-9_:]+)", line)
+            S = int(sq.group(2)) if sq else 0
+            seq = int(sq.group(1)) if sq else 0
+            blend = (bl.group(1).split(":", 1)[0] if bl else "")
+            w = {"n": n, "steps": S, "seq": seq, "blend": blend, "phase": "", "w": 0, "s": 0,
+                 "step_done": False, "done": 0, "total": n * S, "frac": 0.0, "unit_ms": 0, "resumed": False}
+            continue
+        mr = re.search(r"window_resume\b(.*)", line)
+        if mr and w:
+            rt = mr.group(1)
+            n = max(1, int(w.get("n") or 1))
+            S = max(1, int(w.get("steps") or 1))
+            seq = int(w.get("seq") or 0)
+            msq = re.search(r"phase=seq\s+skipped_windows=(\d+)/(\d+)", rt)
+            msa = re.search(r"phase=seq\s+skipped_all\s+windows=(\d+)", rt)
+            mj = re.search(r"phase=joint\s+skipped_steps=(\d+)/(\d+)", rt)
+            if msq:
+                k, n2 = int(msq.group(1)), int(msq.group(2))
+                n = w["n"] = n2
+                seq_eff = seq or S
+                done = k * seq_eff
+                w.update(phase="seq", w=k, s=seq_eff, step_done=True, done=done, total=n * S,
+                         frac=min(1.0, done / max(1, n * S)), resumed=True)
+            elif msa:
+                n2 = int(msa.group(1))
+                n = w["n"] = n2
+                done = seq * n
+                w.update(phase="joint", w=0, s=seq, step_done=True, done=done, total=n * S,
+                         frac=min(1.0, done / max(1, n * S)), resumed=True)
+            elif mj:
+                k, S2 = int(mj.group(1)), int(mj.group(2))
+                S = w["steps"] = S2
+                done = k * n
+                w.update(phase="joint", w=0, s=k, step_done=True, done=done, total=n * S,
+                         frac=min(1.0, done / max(1, n * S)), resumed=True)
+            continue
+        msub = re.search(r"window_substep\b(.*)", line)
+        if msub:
+            t = msub.group(1)
+            st = re.search(r"\bstep=(\d+)/(\d+)", t)
+            wn = re.search(r"\bwindow=(\d+)/(\d+)", t)
+            if not st or not wn:
+                continue
+            s, S = int(st.group(1)), int(st.group(2))
+            k, n = int(wn.group(1)), int(wn.group(2))
+            sb = re.search(r"\bsub=(\d+)/(\d+)", t)
+            sub_i, sub_n = (int(sb.group(1)), int(sb.group(2))) if sb else (1, 1)
+            ms_m = re.search(r"\bms=([\d.]+)", t)
+            ms = float(ms_m.group(1)) if ms_m else 0.0
+            if not w:
+                w = {"n": n, "steps": S, "seq": 0, "blend": "", "unit_ms": 0}
+            w["n"], w["steps"] = n, S
+            in_step = ((sub_i - 1) * n + k) / max(1, sub_n)
+            done_f = max(0.0, (s - 1) * n + in_step)
+            w.update(phase="joint", w=k, s=s, sub_i=sub_i, sub_n=sub_n, step_done=False,
+                     done=min(n * S, int(round(done_f))), total=n * S,
+                     unit_ms=(ms if ms > 0 else w.get("unit_ms", 0)),
+                     frac=min(1.0, done_f / max(1, n * S)), resumed=False)
             continue
         m = re.search(r"window_step\b(.*)", line)
         if not m:
@@ -2111,19 +2170,21 @@ def win_from_log(lines, prev=None):
         ms = g(r"\bms=([\d.]+)")
         ms = float(ms.group(1)) if ms else 0.0
         if not w:
-            w = {"n": n, "steps": S, "seq": S if wn else 0}
+            w = {"n": n, "steps": S, "seq": S if wn else 0, "blend": ""}
         w["n"], w["steps"] = n, S
         joint = "phase=joint" in t or not wn
         seq = w.get("seq") or 0
         if joint:
             done = seq * n + max(0, s - seq) * n
-            w.update(phase="joint", w=0, s=s, unit_ms=ms / max(1, n))
+            w.update(phase="joint", w=n, s=s, step_done=True, done=done, total=n * S,
+                     unit_ms=(ms / max(1, n) if ms > 0 else w.get("unit_ms", 0)), resumed=False)
         else:
             k = int(wn.group(1))
             if not seq or seq < s:
                 seq = w["seq"] = S if not seq else max(seq, s)
             done = (k - 1) * seq + s
-            w.update(phase="seq", w=k, s=s, unit_ms=ms)
+            w.update(phase="seq", w=k, s=s, step_done=(s >= seq), done=done, total=n * S,
+                     unit_ms=(ms if ms > 0 else w.get("unit_ms", 0)), resumed=False)
         w["frac"] = min(1.0, done / max(1, n * S))
     return w
 
@@ -3432,6 +3493,10 @@ def run_job(job):
             log(f"开了长视频分窗口：tela 分窗口时不支持 CFG 大于 1，已把 CFG {req.get('cfg')} 改成 1")
         req["cfg"] = 1
         req.pop("prompt_neg", None)
+        if not req.get("window_blend"):
+            gwb = str(SETTINGS.get("window_blend") or "auto").strip()
+            if gwb in ("pin", "average"):
+                req["window_blend"] = gwb
     caps = tela_caps()
     resume_id = None
     if windowed and caps.get("window_checkpoint"):
@@ -3531,6 +3596,10 @@ def run_job(job):
                     seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
                     seg_req["cfg"] = 1
                     seg_req.pop("prompt_neg", None)
+                if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
+                    gwb = str(SETTINGS.get("window_blend") or "auto").strip()
+                    if gwb in ("pin", "average"):
+                        seg_req["window_blend"] = gwb
                 seg_refs = list(base_refs)
                 guide_src = ref_vid if use_ext_ref else cur_video
                 guide_dur = ref_dur if use_ext_ref else float(rp["orig_dur"])
@@ -3628,6 +3697,10 @@ def run_job(job):
                 seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
                 seg_req["cfg"] = 1
                 seg_req.pop("prompt_neg", None)
+            if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
+                gwb = str(SETTINGS.get("window_blend") or "auto").strip()
+                if gwb in ("pin", "average"):
+                    seg_req["window_blend"] = gwb
             base_refs = [r for r in (seg_req.get("refs") or []) if kind_of(ref_base(r)) != "video"]
             if base_refs:
                 seg_req["refs"] = base_refs
@@ -4224,7 +4297,7 @@ class Handler(BaseHTTPRequestHandler):
                     w = win_from_log(seen)
                     if w:
                         old = cur.get("win") or {}
-                        if w.get("frac") != old.get("frac") or w.get("n") != old.get("n"):
+                        if w.get("frac") != old.get("frac") or w.get("n") != old.get("n") or w.get("w") != old.get("w") or w.get("s") != old.get("s"):
                             cur["win_t"] = time.time()            # 这一份活刚跑完的时间，界面用它在两行日志之间平滑地走
                         cur["win"] = w
                         if w.get("phase") and cur["stage"] in ("编码", "准备"):
@@ -4278,6 +4351,29 @@ class Handler(BaseHTTPRequestHandler):
         item = register_input(p, name, kind_of(name))
         item["sha"] = hashlib.sha256(data).hexdigest()
         save_index()
+        return self.send_json({"ok": True, **item})
+
+    def post_api_cache_image(self):
+        """保存临时编辑生成的图片（遮罩 / 扩图）到 cache/ 目录，不污染素材库 inputs/。"""
+        name = urllib.parse.unquote(self.headers.get("X-Filename") or "edit.png")
+        ext = Path(name).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            ext = ".png"
+        data = self.read_body()
+        if not data:
+            return self.send_json({"ok": False, "error": "空文件"}, 400)
+        CACHE.mkdir(parents=True, exist_ok=True)
+        p = CACHE / f"edit_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
+        p.write_bytes(data)
+        meta = probe(p) or {}
+        if not (meta.get("width") and meta.get("height")) and data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            import struct
+            w, h = struct.unpack(">II", data[16:24])
+            meta["width"], meta["height"] = w, h
+        item = {
+            "path": str(p), "name": name, "kind": "image", "meta": meta,
+            "poster": None, "strip": None, "origin": "cache", "created": time.time(),
+        }
         return self.send_json({"ok": True, **item})
 
     def post_api_cuts(self):
@@ -5075,7 +5171,7 @@ class Handler(BaseHTTPRequestHandler):
             if g and not g.isdigit():
                 return self.send_json({"ok": False, "error": "显卡编号不对"})
             SETTINGS["gpu"] = g
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse"):
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)

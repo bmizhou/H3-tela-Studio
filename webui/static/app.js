@@ -311,8 +311,21 @@ const snap32 = v => Math.max(64, Math.round(v / 32) * 32);
 const sideOf = (t = tab) => SIDES.includes(ST[t].side) ? ST[t].side : 736;
 // 按短边和宽高比算出尺寸（长边取到 32 的倍数）
 const sideSize = (side, ar) => ar >= 1 ? [snap32(side * ar), side] : [side, snap32(side / ar)];
-// “跟随”时照着哪份素材的比例：人物替换看参考视频，首尾帧看首帧
+// 生图页“跟随”优先级：图 1 → 图 2 → 图 3… → 底图
+function imgAutoInfo(t = tab) {
+  const a = (ST[t] && ST[t].assets) || {};
+  const pics = a.pics || [];
+  for (let i = 0; i < pics.length; i++) {
+    const m = pics[i] && pics[i].meta;
+    if (m && m.width && m.height) return { ar: m.width / m.height, label: `跟随图${i + 1}` };
+  }
+  const c = (a.canvas || [])[0], cm = c && c.meta;
+  if (cm && cm.width && cm.height) return { ar: cm.width / cm.height, label: '跟随底图' };
+  return { ar: 0, label: '跟随参考图' };
+}
+// “跟随”时照着哪份素材的比例：生图看图1→图2→图3→底图；人物替换看参考视频；首尾帧看首帧
 function srcAspect(t = tab) {
+  if (TABS[t] && TABS[t].image) return imgAutoInfo(t).ar;
   const a = ST[t].assets || {}, x = (a.video || [])[0] || (a.first || [])[0], m = x && x.meta;
   return m && m.width && m.height ? m.width / m.height : 0;
 }
@@ -467,7 +480,7 @@ const TABS = {
       { id: 'default', name: 'tela 默认', desc: 'H3-Image 主模型由 tela 自动选步数和采样器。' },
       { id: 'std25', name: '标准 25 步', desc: '用 Ref2VA 主模型出 4–8MP 图时的官方写法。', sampler: 'euler', cfg: 1, knots: K25 },
     ],
-    image: true,
+    image: true, ratioAuto: 'img', ratioAutoName: '跟随',
     ph: '描述画面。例：35mm 胶片质感，<Picture 1> 里的人坐在街边咖啡馆，午后自然光，浅景深。',
     templates: [
       ['人像', '［人物］，［服装］，［场景］，［光线］，50mm 镜头，浅景深，真实摄影质感。'],
@@ -484,9 +497,9 @@ const DEF = tab => {
   t.slots.forEach(s => assets[s.key] = []);
   return {
     assets, prompt: '', neg: '', showNeg: false, ckpt: '', preset: t.presets[0].id, loras: [],
-    ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), ratioRef: null, tier: 4, side: 736, sec: 3, frames: 73,
+    ratio: t.ratioAuto ? 'auto' : (t.image ? '3:4' : '16:9'), ratioRef: null, tier: 4, side: 736, sec: 3, frames: 73,
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
-    winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
+    winOn: false, winFrames: 141, winOverlap: 39, winBlend: '', sampler: '', steps: '', cfg: '', autoFill: true,
     shiftV: '', shiftA: '', refSize: '', dials: [], audioWin: { on: false, s: 0, e: '' },
     repairPad: 1.5, repairDenoise: 1.0, repairUseOrigCanvas: false,
     stitchSeam: 1.5, stitchPad: 1.0, stitchDenoise: 1.0,
@@ -530,7 +543,7 @@ function fillState(t, src) {
   if (s.pika === undefined) s.pika = /pika_h3_flex/i.test((s.plora || {})['turbo8:0'] || '');
   // 时长按整秒选：老存档只有帧数，换算成最接近的秒数；帧数总是由秒数向上取到 H3 能接受的 17k+5
   if (src && src.sec == null && src.frames) s.sec = Math.round(src.frames / FPS);
-  s.sec = clamp(Math.round(+s.sec || 3), 1, 60);
+  s.sec = Math.max(1, Math.round(+s.sec || 3));
   s.frames = framesFor(s.sec);
   s.repairPad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
   s.repairDenoise = clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0);
@@ -548,6 +561,7 @@ function loadState() {
   for (const t of TAB_IDS) ST[t] = fillState(t, saved[t]);
   // 人物替换页的默认采样改成「加速 LoRA + pika」：老存档只改这一次，之后用户自己选的照旧记着
   if (!localStorage.getItem('h3tela_def_pika')) { localStorage.setItem('h3tela_def_pika', '1'); if (ST.ref && saved.ref) setPika(true, 'ref'); }
+  if (!localStorage.getItem('h3tela_def_img_auto')) { localStorage.setItem('h3tela_def_img_auto', '1'); if (ST.img) ST.img.ratio = 'auto'; }
   try { sel = JSON.parse(localStorage.getItem('h3tela_sel') || '{}'); } catch (e) { }
 }
 let _sv;
@@ -829,7 +843,14 @@ function renderAssets() {
     let body = '';
     if (sl.plain) {
       const x = items[0];
-      body = x ? `<div class="alist" data-drop="${sl.key}"><div class="acard vref" title="${esc(x.name)}"><div class="ic pv">${x.kind === 'image' || x.poster ? `<img src="${fileUrl(x.poster || x.path)}" alt="">` : ic('video')}</div><div class="t"><b>${esc(x.name)}</b><span>${sl.plain}${x.kind === 'video' && x.meta && x.meta.duration ? ' · ' + secs(x.meta.duration) : ''}</span></div><button class="mini-x" data-rm="${sl.key}:0">${ic('x', 's')}</button></div></div>`
+      const imgPlainActs = tab === 'img' && x
+        ? (sl.key === 'canvas'
+            ? `<button class="acard-act" data-img-edit="canvas:0" title="打开图片编辑：可切换遮罩绘制或画布扩图">编辑</button>`
+            : sl.key === 'mask' && (s.assets.canvas || []).length
+              ? `<button class="acard-act" data-img-edit="canvas:0:mask" title="回到画布继续修改当前遮罩">编辑</button>`
+              : '')
+        : '';
+      body = x ? `<div class="alist" data-drop="${sl.key}"><div class="acard vref" title="${esc(x.name)}"><div class="ic pv">${x.kind === 'image' || x.poster ? `<img src="${fileUrl(x.poster || x.path)}" alt="">` : ic('video')}</div><div class="t"><b>${esc(x.name)}</b><span>${sl.plain}${x.meta && x.meta.width ? ` · ${x.meta.width}×${x.meta.height}` : ''}${x.kind === 'video' && x.meta && x.meta.duration ? ' · ' + secs(x.meta.duration) : ''}</span></div>${imgPlainActs}<button class="mini-x" data-rm="${sl.key}:0">${ic('x', 's')}</button></div></div>`
         : ups.length ? `<div class="drop" style="min-height:72px"><b>上传中 ${ups[0].pct}%</b></div>` : dropHtml(sl, true);
     } else if (sl.kind === 'image' && sl.multi) {
       if (!items.length && !ups.length) body = dropHtml(sl);
@@ -837,6 +858,8 @@ function renderAssets() {
           <div class="th ${x.promptOnly && sl.key === 'pics' && cap('refsz') ? 'po-on' : ''}" draggable="true" data-th="${sl.key}:${i}" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入标签 · 拖动调整顺序 · 把图片拖到这张上是替换">
             <img src="${fileUrl(x.poster || x.path)}" alt="" draggable="false"><span class="tk">${esc(tk[sl.key][i])}</span>
             ${sl.key === 'pics' && cap('refsz') ? `<button class="po" data-po="${i}" title="${x.promptOnly ? '现在只给文本编码器看（不当画面参考）。点一下恢复成正常参考图' : '仅提示：这张图只给文本编码器看懂内容，不当画面参考（不占显存、不会照搬它的画面）'}">仅提示</button>` : ''}
+            ${tab === 'img' && sl.key === 'pics' && x._origAsset ? `<span class="th-exp-tag" title="已扩图">扩</span>` : ''}
+            ${tab === 'img' && sl.key === 'pics' ? `<div class="th-acts"><button class="th-act ${x._origAsset ? 'on' : ''}" data-img-edit="pics:${i}" title="编辑参考图：弹窗内可切换「遮罩绘制」或「画布扩图」">编辑</button></div>` : ''}
             <button class="rm" data-rm="${sl.key}:${i}">${ic('x', 's')}</button></div>`).join('')
         + ups.map(u => `<div class="th add">${u.pct}%</div>`).join('')
         + `<button class="th add" data-add="${sl.key}" title="添加">${ic('plus')}</button></div>`;
@@ -865,8 +888,10 @@ function renderAssets() {
     }
     // 可折叠的素材格（附加参考视频）：默认收起，点标题展开；放了素材的一直展开
     const folded = sl.fold && !items.length && !ups.length && !FOLD_OPEN.has(tab + ':' + sl.key);
+    const headAct = tab === 'img' && sl.key === 'mask' && (s.assets.canvas || []).length
+      ? `<button class="slot-act" data-img-edit="canvas:0:mask" title="在底图上直接涂抹重绘遮罩并自动传入 tela">${items.length ? '修改遮罩' : '在原图上画遮罩'}</button>` : '';
     return `<div class="slot ${sl.fold ? 'foldable' : ''} ${folded ? 'folded' : ''}"><div class="slot-head" ${sl.fold ? `data-fold="${sl.key}" title="${folded ? '点击展开' : '点击收起'}"` : ''}>${sl.fold ? `<span class="fold-ic">${ic('chevR', 's')}</span>` : ''}<span class="name">${sl.label}</span>${sl.optional ? '<span class="opt">可选</span>' : ''}
-      <span class="grow"></span>${tkLabel && !folded ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${folded ? '' : body + (sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(slotMulti(sl) && sl.tipMulti || sl.tip)}</div>` : '')}</div>`;
+      <span class="grow"></span>${headAct}${tkLabel && !folded ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${folded ? '' : body + (sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(slotMulti(sl) && sl.tipMulti || sl.tip)}</div>` : '')}</div>`;
   }).join('') + (tab === 'ref' ? `<div class="slot"><div class="slot-head"><span class="name">分镜 md</span><span class="opt">可选</span></div>
       ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
           <button class="mini-x" data-mdre="1" title="重新读取：md 文件在外面改过之后点一下">${ic('redo', 's')}</button><button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
@@ -1193,6 +1218,8 @@ function bindAssets() {
   for (const box of [$('#assets'), $('#stage')]) {
   box.addEventListener('click', e => {
     const lib = e.target.closest('[data-lib]'); if (lib) { e.stopPropagation(); return openLib(lib.dataset.lib); }
+    const imEd = e.target.closest('[data-img-edit]');
+    if (imEd) { e.stopPropagation(); const [k, i, m] = imEd.dataset.imgEdit.split(':'); return openImgEditor(k, +i, m || 'mask'); }
     const po = e.target.closest('[data-po]');
     if (po) { e.stopPropagation(); const x = S().assets.pics[+po.dataset.po]; x.promptOnly = !x.promptOnly; save(); renderAssets(); return; }
     const rm = e.target.closest('[data-rm]');
@@ -1283,7 +1310,7 @@ function renderComposerBar() {
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
   const rlP = !t.image && tab !== 'repair' && tab !== 'stitch' && !(tab === 'ref' && MDM) ? parseRelayPrompt(s.prompt || '') : null;
   const durS = mdP ? mdP.len : (rlP && rlP.segs.length ? rlP.netFrames / FPS : (g ? cutLen(g) : s.sec));
-  const ratio = s.ratio === 'match' && s.ratioRef ? '同素材比例' : s.ratio === 'auto' ? '跟随素材' : s.ratio === 'custom' ? customWH(s).join('×') : s.ratio;
+  const ratio = s.ratio === 'match' && s.ratioRef ? '同素材比例' : s.ratio === 'auto' ? (t.image ? imgAutoInfo(tab).label : '跟随素材') : s.ratio === 'custom' ? customWH(s).join('×') : s.ratio;
   const pic = tab === 'repair'
     ? `<b>±${(+(s.repairPad ?? 1.5) || 1.5).toFixed(1)}s 缓冲</b><i></i>重绘 ${(+(s.repairDenoise ?? 1.0) || 1.0).toFixed(2)}`
     : tab === 'stitch'
@@ -1610,7 +1637,13 @@ function currentSize(t = tab) {
   const s = ST[t], T = TABS[t];
   if (s.ratio === 'custom') { const [w, h] = customWH(s); return { size: `${w}x${h}`, label: `${w} × ${h}` }; }
   const mar = s.ratio === 'match' ? matchAspect(t) : 0;
-  if (T.image) { const [w, h] = imgSize(s.ratio, s.tier, mar); return { size: `${w}x${h}`, label: `${w} × ${h}` }; }
+  if (T.image) {
+    if (s.ratio === 'auto') {
+      const info = imgAutoInfo(t), [w, h] = imgSize('3:4', s.tier, info.ar);
+      return { size: `${w}x${h}`, label: info.ar ? `${w} × ${h}（${info.label}）` : `${w} × ${h}（默认 3:4）` };
+    }
+    const [w, h] = imgSize(s.ratio, s.tier, mar); return { size: `${w}x${h}`, label: `${w} × ${h}` };
+  }
   const side = sideOf(t);
   let ar;
   if (s.ratio === 'match' && mar > 0) {
@@ -1676,7 +1709,7 @@ function renderInspector() {
   } else {
     const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
       : VRATIOS.map(([k, w, hh]) => [k, w, hh]);
-    const autoBtn = !T.image && T.ratioAuto ? `<button class="ratio auto ${s.ratio === 'auto' ? 'on' : ''}" data-ratio="auto">${ratioIcon(14, 14)}${T.ratioAutoName}</button>` : '';
+    const autoBtn = T.ratioAuto ? `<button class="ratio auto ${s.ratio === 'auto' ? 'on' : ''}" data-ratio="auto">${ratioIcon(14, 14)}${T.ratioAutoName}</button>` : '';
     const matchHtml = s.ratio === 'match' && s.ratioRef
       ? `<div class="lora ratio-ref-card" style="margin-top:6px"><div class="lora-top"><b id="pickRatioSrc" title="${esc(s.ratioRef.name)} · 点击换一张">${esc(s.ratioRef.name)}</b><span class="fixed">${s.ratioRef.width}×${s.ratioRef.height}</span><button class="mini-x" id="clearRatioSrc" title="取消匹配比例">${ic('x', 's')}</button></div></div>`
       : `<button class="addrow" id="pickRatioSrc" style="margin-top:6px">${ic('image', 's')}按图片 / 视频匹配比例…</button>`;
@@ -1701,9 +1734,10 @@ function renderInspector() {
     } else if (tab === 'ref' && guideOf()) {
       /* 时长跟参考视频里选中的片段走，在时间轴上看 */
     } else {
-      h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${durLabel(s.sec)}</span></div>
-        <input type="range" min="1" max="60" step="1" value="${s.sec}" id="durR"><div class="ticks num at">${[5, 10, 15, 20, 30, 45, 60].map(t => `<span style="left:${(t - 1) / 59 * 100}%">${t}s</span>`).join('')}</div>
-        ${s.frames > singleMaxF() ? (!T.window ? `<div class="hint warn">超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），可能会失败。</div>` : s.winOn ? `<div class="hint">已打开「长视频分窗口」，分段生成。</div>` : `<div class="hint warn">${winWarnText()}。</div>`) : ''}</div>`;
+      const durFree = !!(T.window && s.winOn), durMax = durFree ? Math.max(180, +s.sec || 180) : 60, durTicks = durFree ? [10, 30, 60, 90, 120, 180].filter(t => t <= durMax) : [5, 10, 15, 20, 30, 45, 60];
+      h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${durLabel(s.sec)}</span>${durFree ? `<input class="inp num" type="number" min="1" step="1" id="durN" value="${s.sec}" style="width:78px;height:26px;padding:0 8px;margin-left:auto" title="已开启长视频分窗口，可自由输入任意秒数">` : ''}</div>
+        <input type="range" min="1" max="${durMax}" step="1" value="${Math.min(durMax, +s.sec || 1)}" id="durR"><div class="ticks num at">${durTicks.map(t => `<span style="left:${(t - 1) / Math.max(1, durMax - 1) * 100}%">${t}s</span>`).join('')}</div>
+        ${s.frames > singleMaxF() ? (!T.window ? `<div class="hint warn">超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），可能会失败。</div>` : s.winOn ? `<div class="hint">已打开「长视频分窗口」，分段生成，不限制总时长。</div>` : `<div class="hint warn">${winWarnText()}。</div>`) : ''}</div>`;
     }
   }
   if (cap('refsz') && T.slots.some(x => x.key === 'pics')) h += `<div class="f"><div class="lb">参考图读入大小<span class="val">${s.refSize === 'max' ? '最大' : '匹配成片'}</span></div>
@@ -1734,11 +1768,13 @@ function renderInspector() {
   const rlWinLock = !T.image && tab !== 'repair' && !(tab === 'ref' && MDM) && parseRelayPrompt(s.prompt || '').segs.length > 0;
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn && !rlWinLock ? 'on' : ''}" id="winT" ${rlWinLock ? 'disabled' : ''}></button></div>
     ${rlWinLock ? `<div class="hint" style="margin:-6px 0 12px">已开启「长片接力」，当前按接力段逐段生成，已自动停用长视频分窗口（保留各自 CFG 与反向提示词，避免和接力重叠遮罩叠加）。清除接力后恢复。</div>`
-      : `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${s.winOverlap} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f && +s.winOverlap === WIN_OV ? 'on' : ''}" ${big ? 'disabled title="当前显存一次出不了这么长，用不了这一档"' : `title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒"`}>${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
-      <div class="hint">窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧。</div>
+      : `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${s.winOverlap} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f && +s.winOverlap === WIN_OV ? 'on' : ''}" title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒${big ? '（超过估算显存档位，可能更吃显存）' : ''}">${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
+      <div class="hint">窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧。</div></div>
+      <div class="f" style="margin:0 0 8px"><div class="lb">分窗跑法</div><div class="seg">${[['', '跟随设置', '沿用右上角「设置 → 常规」里的长视频分窗跑法'], ['auto', 'auto', '有参考/引导视频自动用全段融合(joint)，无引导自动用逐窗接力(seq)'], ['pin', 'seq', '按窗口顺序逐个跑完，尾帧接力，中断回退粒度最小'], ['average', 'joint', '每步扫过全部窗口加权融合，接缝最平滑、首尾最一致']].map(([v, n, tip]) => `<button data-wblend="${v}" class="${(s.winBlend || '') === v ? 'on' : ''}" title="${tip}">${n}</button>`).join('')}</div>
+      <div class="hint">${MULTISTEP.includes(s.sampler || pr.sampler) && ((s.winBlend || (SETTINGS && SETTINGS.window_blend) || 'auto') === 'average') ? '当前采样器需要历史状态，实际生成时会自动改用「逐窗 (seq)」。' : `当前全局设置：${{ auto: '自动 (auto)', pin: '逐窗 (seq)', average: '融合 (joint)' }[(SETTINGS && SETTINGS.window_blend) || 'auto'] || '自动 (auto)'}；也可在此单独覆盖。`}</div></div>
       <div class="wtpl"><b>${ic('spark', 's')}让 AI 帮你改提示词</b><span>分窗口要用 || 把提示词按窗口分段。复制改写模板（已经带上这条视频的窗口时间），贴到 ChatGPT、Claude、DeepSeek 这类 AI 聊天窗口，把改好的结果贴回提示词框。</span>
         <button class="gbtn ws-cp big" data-copytpl="cur">${ic('doc', 's')}复制分窗改写模板</button>
-        <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div></div>`}</div>`;
+        <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div>`}</div>`;
   // —— 高级
   h += `<div class="adv sec" data-s="adv"><div class="hint" style="margin:0 0 10px">这里的都留空就跟随采样预设。</div>
     <div class="f"><div class="lb">采样器</div>${isNew()
@@ -1805,6 +1841,7 @@ function bindInspector() {
     else if (d.fblur !== undefined) s.faceBlur = d.fblur;
     else if (d.sampler !== undefined) s.sampler = d.sampler;
     else if (d.wpre !== undefined) { s.winFrames = +d.wpre; s.winOverlap = WIN_OV; }
+    else if (d.wblend !== undefined) s.winBlend = d.wblend;
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
@@ -1828,13 +1865,14 @@ function bindInspector() {
     save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || b.id === 'cnT' || d.cnsrc || d.inp !== undefined || b.id === 'clearRatioSrc') renderAssets();
   });
   // 时长滑块松手后刷新提示：超过显存一次能生成的长度、又没开分窗口时提醒一下（拖动中不重画，免得滑块被打断）
-  box.addEventListener('change', e => { if (e.target.id !== 'durR') return; renderInspector(); renderComposerBar(); tipWin(); });
+  box.addEventListener('change', e => { if (e.target.id !== 'durR' && e.target.id !== 'durN') return; renderInspector(); renderComposerBar(); tipWin(); });
   box.addEventListener('change', e => { if (['repPad', 'repDen', 'stSeam', 'stPad', 'stDen'].includes(e.target.id)) { renderStage(); renderComposerBar(); renderInspector(); } });
   box.addEventListener('change', e => { if (e.target.dataset.pstr !== undefined) { renderInspector(); renderComposerBar(); } });   // 松手后出现/去掉「恢复默认」
   box.addEventListener('input', e => {
     const el = e.target, s = S();
     if (el.type === 'range') rangeFill(el);
-    if (el.id === 'durR') { s.sec = +el.value; s.frames = framesFor(s.sec); $('#durVal').innerHTML = durLabel(s.sec); save(); }
+    if (el.id === 'durR') { s.sec = +el.value; s.frames = framesFor(s.sec); $('#durVal').innerHTML = durLabel(s.sec); const dn = $('#durN'); if (dn) dn.value = s.sec; save(); }
+    if (el.id === 'durN') { const v = Math.max(1, Math.round(+el.value || 1)); s.sec = v; s.frames = framesFor(v); $('#durVal').innerHTML = durLabel(v); const dr = $('#durR'); if (dr) { if (v > +dr.max) dr.max = v; dr.value = v; rangeFill(dr); } save(); }
     if (el.id === 'repPad') { s.repairPad = +el.value; const pv = $('#repPadV'); if (pv) pv.textContent = (+el.value).toFixed(1) + ' 秒'; save(); }
     if (el.id === 'repDen') { s.repairDenoise = +el.value; const dv = $('#repDenV'); if (dv) dv.textContent = (+el.value).toFixed(2); save(); }
     if (el.id === 'stSeam') { s.stitchSeam = +el.value; const sv = $('#stSeamV'); if (sv) sv.textContent = `${(+el.value).toFixed(1)} 秒（共 ${((+el.value) * 2).toFixed(1)} 秒）`; save(); }
@@ -2289,6 +2327,7 @@ async function openRepairModal(h) {
     winOn: !!f.winOn,
     winFrames: f.winFrames || 141,
     winOverlap: f.winOverlap || WIN_OV,
+    winBlend: f.winBlend || '',
     repairPad: f.repairPad ?? 1.5,
     repairDenoise: f.repairDenoise ?? 1.0,
   });
@@ -2660,7 +2699,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
-  if (req.window_frames && isNew()) { const wb = MULTISTEP.includes(sampler) ? 'pin' : '';  /* 衔接方式用 tela 默认（自动）；多步采样器只能用接续 */ if (wb) req.window_blend = wb; }
+  if (req.window_frames && isNew()) { const uwb = (o && o.winBlend) || s.winBlend || (SETTINGS && SETTINGS.window_blend) || 'auto'; const wb = MULTISTEP.includes(sampler) ? 'pin' : (uwb === 'pin' || uwb === 'average' ? uwb : ''); if (wb) req.window_blend = wb; }
   if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
   else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
@@ -2784,8 +2823,8 @@ function renderStatus() {
     const idx = STEPS.indexOf(stage);
     let fills = null;
     if (WN) {
-      const n = WN.n, S = Math.max(1, WN.steps || 1), joint = WN.phase === 'joint';
-      const per = (joint ? WN.unit_ms * n : WN.unit_ms) / 1000, inc = joint ? 1 / S : 1 / (n * S);
+      const n = WN.n, S = Math.max(1, WN.steps || 1);
+      const per = (WN.unit_ms || 0) / 1000, inc = 1 / (n * S);
       const live = WN.phase && per > 0 && idx === 2 ? Math.min(0.9, (WN.age || 0) / per) * inc : 0;
       const f = idx > 2 ? 1 : clamp((WN.frac || 0) + live, 0, 1);
       fills = f;
@@ -2797,23 +2836,47 @@ function renderStatus() {
     const pvSrc = pvOk ? livePreviewUrl(cur) : '';
     let barPct = fills != null ? Math.max(2, fills * 100) : pct;
     const qLen = (STATUS.queue || []).length;
-    let winTagText = WN ? (WN.phase === 'joint' ? `全段融合 (${WN.n} 段) · 步 ${WN.s}/${WN.steps}` : (WN.phase === 'seq' ? `第 ${WN.w}/${WN.n} 段 · 步 ${WN.s}/${WN.steps}` : `共 ${WN.n} 段 · 准备采样`)) : '';
-    let winShort = WN ? (WN.phase === 'joint' ? `融合 ${WN.s}/${WN.steps}` : (WN.phase === 'seq' ? `第 ${WN.w}/${WN.n} 段` : `共 ${WN.n} 段`)) : '';
+    const wnAuto = WN && WN.blend === 'auto' ? '自动·' : '';
+    const wnMode = WN ? (WN.phase === 'joint' ? `${wnAuto}全段融合` : WN.phase === 'seq' ? `${wnAuto}逐窗接力` : '分窗口') : '';
+    const wnTot = WN ? (WN.total || WN.n * Math.max(1, WN.steps || 1)) : 0;
+    const wnDone = WN ? (WN.done ?? Math.round((WN.frac || 0) * wnTot)) : 0;
+    const wnJointMid = !!(WN && WN.phase === 'joint' && WN.w > 0 && !WN.step_done);
+    let winTagText = WN ? (WN.phase === 'joint'
+      ? (wnJointMid ? `${wnMode} · 步 ${WN.s}/${WN.steps} · 窗 ${WN.w}/${WN.n}（${wnDone}/${wnTot}）` : `${wnMode} · 步 ${WN.s}/${WN.steps}（${wnDone}/${wnTot}）`)
+      : (WN.phase === 'seq' ? `${wnMode} · 窗 ${WN.w}/${WN.n} · 步 ${WN.s}/${WN.steps}（${wnDone}/${wnTot}）` : `共 ${WN.n} 窗 · 准备采样`)) : '';
+    let winShort = WN ? (WN.phase === 'joint'
+      ? (wnJointMid ? `融合 ${WN.s}/${WN.steps}·窗${WN.w}/${WN.n}` : `融合 ${WN.s}/${WN.steps}`)
+      : (WN.phase === 'seq' ? `窗 ${WN.w}/${WN.n}·步${WN.s}/${WN.steps}` : `共 ${WN.n} 窗`)) : '';
     let winTrackHtml = (WN && WN.n > 1) ? (() => {
-      const n = WN.n, showSegs = n <= 36;
+      const n = WN.n, S = Math.max(1, WN.steps || 1), showSegs = n <= 36;
       const segsHtml = showSegs ? Array.from({ length: n }, (_, k) => {
         const no = k + 1;
-        let cls = '', wPct = 0;
-        if (idx > 2) { cls = 'done'; wPct = 100; }
-        else if (WN.phase === 'joint') { cls = 'joint'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.steps || 1), 0.1, 1) * 100); }
-        else if (WN.phase === 'seq') {
-          if (no < WN.w) { cls = 'done'; wPct = 100; }
-          else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.seq || WN.steps || 1), 0.12, 1) * 100); }
+        let cls = '', wPct = 0, tip = `第 ${no}/${n} 窗`;
+        if (idx > 2) { cls = 'done'; wPct = 100; tip += '（采样完成）'; }
+        else if (WN.phase === 'joint') {
+          if (wnJointMid) {
+            if (no <= WN.w) { cls = 'joint'; wPct = Math.round(clamp(WN.s / S, 0.08, 1) * 100); tip += `（第 ${WN.s}/${S} 步已扫完）`; }
+            else if (no === WN.w + 1) { cls = 'joint cur'; wPct = Math.round(clamp((WN.s - 0.5) / S, 0.1, 1) * 100); tip += `（正在算第 ${WN.s}/${S} 步）`; }
+            else { cls = 'joint prev'; wPct = Math.round(clamp((WN.s - 1) / S, 0, 1) * 100); tip += `（已完成 ${WN.s - 1}/${S} 步）`; }
+          } else {
+            const nextScan = (WN.s || 0) < S && no === 1;
+            cls = nextScan ? 'joint cur' : 'joint';
+            wPct = Math.round(clamp((WN.s || 0) / S, nextScan ? 0.08 : 0, 1) * 100);
+            tip += `（已完成 ${WN.s || 0}/${S} 步）`;
+          }
+        } else if (WN.phase === 'seq') {
+          if (no < WN.w || (no === WN.w && WN.step_done)) { cls = 'done'; wPct = 100; tip += '（已完成）'; }
+          else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.seq || S), 0.12, 1) * 100); tip += `（步 ${WN.s}/${WN.seq || S}）`; }
         }
-        return `<span class="run-wseg ${cls}" title="第 ${no}/${n} 段"><i style="width:${wPct}%"></i></span>`;
+        return `<span class="run-wseg ${cls}" title="${tip}"><i style="width:${wPct}%"></i></span>`;
       }).join('') : '';
-      const labelL = idx > 2 ? `全部 ${n} 段采样完成` : (WN.phase === 'joint' ? `正在全段协同融合（共 ${n} 段 · 第 ${WN.s}/${WN.steps} 步）` : (WN.phase === 'seq' ? `当前：第 ${WN.w} / ${n} 段（本段步 ${WN.s}/${WN.seq || WN.steps}）` : `分窗口模式 · 共 ${n} 段`));
-      return `${segsHtml ? `<div class="run-wtrack">${segsHtml}</div>` : ''}<div class="run-wmeta"><span>${labelL}</span><span>共 ${n} 段</span></div>`;
+      let labelL = `分窗口模式 · 共 ${n} 窗`;
+      if (idx > 2) labelL = `全部 ${n} 窗采样完成（共 ${wnTot} 单元）`;
+      else if (WN.resumed) labelL = `已从断点恢复 · ${wnMode}（跳过前 ${WN.phase === 'joint' ? `${WN.s}/${S} 步` : `${WN.w}/${n} 窗`}）`;
+      else if (WN.phase === 'joint') labelL = wnJointMid ? `${wnMode}：第 ${WN.s}/${S} 步 · 已扫过 ${WN.w}/${n} 窗${WN.w < n ? `（正在算第 ${WN.w + 1} 窗）` : ''}` : `${wnMode}：已完成第 ${WN.s}/${S} 步${WN.s < S ? `（进入第 ${WN.s + 1} 步）` : ''}`;
+      else if (WN.phase === 'seq') labelL = `${wnMode}：第 ${WN.w}/${n} 窗（本窗步 ${WN.s}/${WN.seq || S}）`;
+      const labelR = wnTot > 0 ? `总进度 ${wnDone}/${wnTot}` : `共 ${n} 窗`;
+      return `${segsHtml ? `<div class="run-wtrack">${segsHtml}</div>` : ''}<div class="run-wmeta"><span>${labelL}</span><span>${labelR}</span></div>`;
     })() : '';
     if (RS) {
       const n = RS.total, curNo = clamp(RS.index || 1, 1, n);
@@ -3222,9 +3285,9 @@ async function openLib(target) {
     const tile = x => { const i = cur().indexOf(x), on = pick && pick.has(x.path);
       const btn = pick ? `<span class="pk">${on ? ic('check', 's') : ''}</span>` : `<button class="del" data-del="${i}" title="清理这个素材（挪进回收站）">${ic('x', 's')}</button>`;
       return x.kind === 'audio' || (!x.poster && x.kind !== 'image')
-        ? `<div class="lib-it au ${on ? 'sel' : ''}" data-i="${i}">${ic(x.kind === 'video' ? 'video' : 'music', 'l')}<span style="font-size:11px;text-align:center">${esc(x.name)}</span>${btn}</div>`
-        : `<div class="lib-it ${on ? 'sel' : ''}" data-i="${i}"><img src="${fileUrl(x.poster || x.path)}" loading="lazy"><span class="kd">${ic(x.kind === 'video' ? 'video' : 'image', 's')}${x.kind === 'video' && x.meta && x.meta.duration ? x.meta.duration.toFixed(1) + 's' : ''}</span>
-            <div class="cap">${esc(x.name)}</div>${btn}</div>`; };
+        ? `<div class="lib-it au ${on ? 'sel' : ''}" data-i="${i}" title="${esc(x.name)}">${ic(x.kind === 'video' ? 'video' : 'music', 'l')}<div class="cap-au"><span class="mq-txt">${esc(x.name)}</span></div>${btn}</div>`
+        : `<div class="lib-it ${on ? 'sel' : ''}" data-i="${i}" title="${esc(x.name)}"><img src="${fileUrl(x.poster || x.path)}" loading="lazy"><span class="kd">${ic(x.kind === 'video' ? 'video' : 'image', 's')}${x.kind === 'video' && x.meta && x.meta.duration ? x.meta.duration.toFixed(1) + 's' : ''}</span>
+            <div class="cap"><span class="mq-txt">${esc(x.name)}</span></div>${btn}</div>`; };
     const n = pick ? pick.size : 0, dis = n ? '' : 'disabled';
     $('#dwBody').innerHTML = `<div class="seg" style="margin-bottom:14px">${[['all', '全部'], ['image', '图片'], ['video', '视频'], ['audio', '音频']].map(([k, n]) => `<button data-k="${k}" class="${libKind === k ? 'on' : ''}">${n}</button>`).join('')}</div>
       ${pick ? `<div class="lib-bar"><span>点素材勾选 · 已选 ${n} 个</span><span class="grow"></span><button class="link" data-lpk="all">全选</button><button class="link" data-lpk="inv">反选</button>${
@@ -3233,6 +3296,20 @@ async function openLib(target) {
       : `<div class="hint" style="margin:-6px 0 12px">${sl ? `点一下放进「${sl.label}」` : '点一下放进当前页对应的素材位置'} · 这里是上传过的素材</div>`}
       ${list.length ? `<div class="lib-grid">${list.map(tile).join('')}</div>`
         : `<div class="lib-empty">${ic(bin ? 'trash' : 'layers', 'l')}<br>${bin ? '回收站是空的' : '还没有' + (libKind === 'all' ? '' : { image: '图片', video: '视频', audio: '音频' }[libKind]) + '素材'}</div>`}`;
+    requestAnimationFrame(() => {
+      $$('#dwBody .lib-it .cap, #dwBody .lib-it .cap-au').forEach(el => {
+        const sp = el.querySelector('.mq-txt');
+        if (!sp) return;
+        const pad = parseFloat(getComputedStyle(el).paddingLeft || 0) + parseFloat(getComputedStyle(el).paddingRight || 0);
+        const avail = Math.max(20, el.clientWidth - pad);
+        const over = sp.scrollWidth - avail;
+        if (over > 2) {
+          el.classList.add('marquee');
+          el.style.setProperty('--mq-dist', `-${Math.ceil(over + 8)}px`);
+          el.style.setProperty('--mq-dur', `${Math.max(4.5, Math.min(18, over / 24 + 2.8)).toFixed(2)}s`);
+        }
+      });
+    });
   };
   openDrawer('素材库', '', '');
   draw();
@@ -3335,6 +3412,8 @@ async function openSettings() {
     <div class="set-col"><b>tela 程序</b><span>留空 = 用自带的 bin\\tela.exe</span><input class="inp" id="s_exe" value="${esc(s.tela_exe)}" placeholder="${esc(r.own_tela || '')}"></div>
     <div class="set-row"><div class="t"><b>成片码率</b><span>H.264 的 CRF，数字越小画质越好、文件越大。0 是无损，文件很大，有些播放器和剪辑软件打不开</span></div>
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
+    <div class="set-row"><div class="t"><b>长视频分窗跑法</b><span>auto：有参考/重绘引导时自动用全段融合(joint)，无引导时用逐窗接力(seq)。seq：逐个窗口跑完再接力。joint：每步扫过全部窗口加权融合，接缝最平滑。从下一条任务起生效</span></div>
+      <div class="ctl"><div class="seg" id="s_wblend">${[['auto', 'auto'], ['pin', 'seq'], ['average', 'joint']].map(([v, n]) => `<button data-v="${v}" class="${(s.window_blend || 'auto') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>出片提醒</b><span>页面在后台时用系统通知提醒</span></div><button class="toggle ${s.notify ? 'on' : ''}" id="s_notify"></button></div>
     <div class="set-row"><div class="t"><b>完成音效提醒</b><span>生成完成或失败时播放提示音</span></div><button class="toggle ${s.notify_sound !== false ? 'on' : ''}" id="s_sound"></button></div>
     </div>
@@ -3394,7 +3473,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, crf: +segPick('s_crf'), window_blend: $('#s_wblend') ? segPick('s_wblend') : undefined, text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
@@ -3434,7 +3513,7 @@ async function openSettings() {
   }, true));
   $('#s_vram').onchange = () => saveNow();
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
-  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
+  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   $('#s_sound').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });
@@ -3599,9 +3678,9 @@ function renderTabs() {
     <button class="tab ${page === 'tasks' ? 'active' : ''}" id="navTasks" title="H3 生成任务队列与进度管理">
       ${ic('clock')}<span>任务中心</span><span class="nav-badge hidden" id="navTaskBadge">0</span>
     </button>`;
-  $('#navCreate').onclick = () => { closeNavMenu(); if (page !== 'create') switchPage('create'); };
+  $('#navCreate').onclick = e => { if (page === 'create') { e.stopPropagation(); openNavMenu('create'); } else { closeNavMenu(); switchPage('create'); } };
   $('#navCreateCaret').onclick = e => { e.stopPropagation(); openNavMenu('create'); };
-  $('#navLongvid').onclick = () => { closeNavMenu(); if (page !== 'longvid') switchPage('longvid'); };
+  $('#navLongvid').onclick = e => { if (page === 'longvid') { e.stopPropagation(); openNavMenu('longvid'); } else { closeNavMenu(); switchPage('longvid'); } };
   $('#navLongvidCaret').onclick = e => { e.stopPropagation(); openNavMenu('longvid'); };
   $('#navTasks').onclick = () => { closeNavMenu(); switchPage('tasks'); };
   updateNavBadges();
@@ -5329,3 +5408,761 @@ function renderTaskCenter(force) {
     renderTaskCenter(true);
   });
 }
+
+// ================================================================== 生图页：ComfyUI 式遮罩编辑器 & Windows 画图式扩图编辑器
+function loadImgEl(url) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error('图片加载失败'));
+    im.src = url;
+  });
+}
+async function uploadCachePng(canvas, filename) {
+  const blob = await new Promise((res, rej) => canvas.toBlob(b => b ? res(b) : rej(new Error('导出 PNG 失败')), 'image/png'));
+  const r = await fetch('/api/cache_image', {
+    method: 'POST',
+    headers: { 'X-Filename': encodeURIComponent(filename) },
+    body: blob,
+  });
+  const j = await r.json();
+  if (!j || !j.ok) throw new Error((j && j.error) || '保存临时图片失败');
+  return j;
+}
+
+function _maskBorderReachable(rgba, w, h) {
+  const n = w * h;
+  const vis = new Uint8Array(n);
+  const q = new Int32Array(n);
+  let head = 0, tail = 0;
+  const push = idx => {
+    if (!vis[idx] && rgba[(idx << 2) + 3] <= 127) {
+      vis[idx] = 1;
+      q[tail++] = idx;
+    }
+  };
+  for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+  for (let y = 1; y < h - 1; y++) { push(y * w); push(y * w + (w - 1)); }
+  while (head < tail) {
+    const cur = q[head++];
+    const x = cur % w, y = (cur - x) / w;
+    if (x > 0) push(cur - 1);
+    if (x + 1 < w) push(cur + 1);
+    if (y > 0) push(cur - w);
+    if (y + 1 < h) push(cur + w);
+  }
+  return vis;
+}
+
+function fillNewlyEnclosedMask(mCtx, W, H, beforeImgData) {
+  const nowImgData = mCtx.getImageData(0, 0, W, H);
+  const maxPx = 1600000;
+  if (W * H <= maxPx) {
+    const visBefore = _maskBorderReachable(beforeImgData.data, W, H);
+    const visNow = _maskBorderReachable(nowImgData.data, W, H);
+    const d = nowImgData.data;
+    let filled = 0;
+    for (let i = 0, n = W * H; i < n; i++) {
+      const o = i << 2;
+      if (d[o + 3] <= 127 && !visNow[i] && visBefore[i]) {
+        d[o] = 255; d[o + 1] = 42; d[o + 2] = 122; d[o + 3] = 255;
+        filled++;
+      }
+    }
+    if (filled > 0) mCtx.putImageData(nowImgData, 0, 0);
+    return filled;
+  }
+  // 超大图缩放网格跑 BFS，再把闭合内部映射回原分辨率
+  const sc = Math.sqrt(maxPx / (W * H));
+  const sw = Math.max(64, Math.round(W * sc)), sh = Math.max(64, Math.round(H * sc));
+  const c1 = document.createElement('canvas'); c1.width = sw; c1.height = sh;
+  const x1 = c1.getContext('2d', { willReadFrequently: true });
+  const tb = document.createElement('canvas'); tb.width = W; tb.height = H;
+  tb.getContext('2d').putImageData(beforeImgData, 0, 0);
+  x1.drawImage(tb, 0, 0, sw, sh);
+  const visBefore = _maskBorderReachable(x1.getImageData(0, 0, sw, sh).data, sw, sh);
+
+  x1.clearRect(0, 0, sw, sh);
+  x1.drawImage(mCtx.canvas, 0, 0, sw, sh);
+  const nowSmall = x1.getImageData(0, 0, sw, sh);
+  const visNow = _maskBorderReachable(nowSmall.data, sw, sh);
+  const fillData = x1.createImageData(sw, sh), fd = fillData.data;
+  let filled = 0;
+  for (let i = 0, n = sw * sh; i < n; i++) {
+    const o = i << 2;
+    if (nowSmall.data[o + 3] <= 127 && !visNow[i] && visBefore[i]) {
+      fd[o] = 255; fd[o + 1] = 42; fd[o + 2] = 122; fd[o + 3] = 255;
+      filled++;
+    }
+  }
+  if (filled > 0) {
+    x1.putImageData(fillData, 0, 0);
+    mCtx.save();
+    mCtx.globalCompositeOperation = 'source-over';
+    mCtx.drawImage(c1, 0, 0, W, H);
+    mCtx.restore();
+  }
+  return filled;
+}
+
+async function openImgEditor(slotKey, idx, initialMode = 'mask') {
+  const s = ST.img;
+  const curItem = s && s.assets && s.assets[slotKey] && s.assets[slotKey][idx];
+  if (!curItem) return toast('未找到要编辑的图片', 'err');
+
+  let mode = initialMode === 'expand' ? 'expand' : 'mask';
+  const origItem = curItem._origAsset || curItem;
+  let curImg, origImg;
+  try {
+    curImg = await loadImgEl(fileUrl(curItem.path));
+    origImg = origItem.path === curItem.path ? curImg : await loadImgEl(fileUrl(origItem.path));
+  } catch (e) { return toast(e.message, 'err'); }
+
+  const mW = curImg.naturalWidth || (curItem.meta && curItem.meta.width) || 1024;
+  const mH = curImg.naturalHeight || (curItem.meta && curItem.meta.height) || 1024;
+  const oW = origImg.naturalWidth || (origItem.meta && origItem.meta.width) || 1024;
+  const oH = origImg.naturalHeight || (origItem.meta && origItem.meta.height) || 1024;
+
+  const modal = document.createElement('div');
+  modal.className = 'im-modal';
+  const cursorEl = document.createElement('div');
+  cursorEl.className = 'im-cursor';
+  document.body.appendChild(modal);
+  document.body.appendChild(cursorEl);
+
+  let modeCleanup = null;
+  function close() {
+    if (modeCleanup) { modeCleanup(); modeCleanup = null; }
+    cursorEl.remove();
+    modal.remove();
+  }
+
+  function renderMode(nextMode) {
+    if (modeCleanup) { modeCleanup(); modeCleanup = null; }
+    cursorEl.style.display = 'none';
+    mode = nextMode;
+    if (mode === 'mask') mountMaskMode();
+    else mountOutpaintMode();
+  }
+
+  function headerHtml(subText, extraRight = '') {
+    return `<div class="im-head">
+      <div class="im-tabs" role="tablist">
+        <button type="button" data-im-tab="mask" class="${mode === 'mask' ? 'on' : ''}">遮罩绘制</button>
+        <button type="button" data-im-tab="expand" class="${mode === 'expand' ? 'on' : ''}">画布扩图</button>
+      </div>
+      <span class="im-sub" id="imHeadSub">${subText}</span>
+      <span class="grow"></span>
+      ${extraRight}
+      <button class="ibtn" id="imClose" title="关闭">${ic('x')}</button>
+    </div>`;
+  }
+  function bindHeader() {
+    $('#imClose', modal).onclick = close;
+    modal.querySelectorAll('[data-im-tab]').forEach(b => b.onclick = () => {
+      const target = b.dataset.imTab;
+      if (target !== mode) renderMode(target);
+    });
+  }
+
+  // -------------------- 模式 1：ComfyUI 风格遮罩绘制 --------------------
+  async function mountMaskMode() {
+    const W = mW, H = mH;
+    const curCanvas = (s.assets.canvas || [])[0];
+    const curMask = (s.assets.mask || [])[0];
+    const sameAsCanvas = curCanvas && curCanvas.path === curItem.path;
+    const defaultSetCanvas = slotKey === 'canvas' || !curCanvas || sameAsCanvas;
+    const szMax = Math.max(240, Math.round(Math.min(W, H) * 0.35));
+    const szDef = Math.max(18, Math.round(Math.min(W, H) * 0.055));
+
+    modal.innerHTML = `<div class="im-box" role="dialog" aria-modal="true">
+      ${headerHtml(`${esc(curItem.name)} · ${W} × ${H} · 涂抹区域 = 白色重绘，未涂抹 = 黑色保留`)}
+      <div class="im-bar">
+        <div class="im-grp">
+          <button class="im-tool on" data-mt="brush" title="涂抹遮罩（白色重绘区域）">画笔</button>
+          <button class="im-tool" data-mt="erase" title="擦除遮罩（恢复黑色保留）">橡皮擦</button>
+          <button class="im-tool" data-mt="rect" title="拖动框选矩形遮罩区域">矩形</button>
+          <button class="im-tool on" id="imAutoFill" title="开启后，用画笔画成闭合图形（如画一个圆）会自动把内部全部选中填充">闭合填充</button>
+        </div>
+        <span class="im-sep"></span>
+        <label class="im-rng">笔刷<input type="range" id="imSz" min="4" max="${szMax}" value="${szDef}"><span id="imSzV">${szDef}px</span></label>
+        <label class="im-rng" title="仅调整编辑时的红色预览透明度，不影响导出给 tela 的黑白遮罩与成像效果">预览透明<input type="range" id="imOp" min="20" max="90" value="58"><span id="imOpV">58%</span></label>
+        <span class="im-sep"></span>
+        <div class="im-grp">
+          <button class="im-tool" id="imUndo" title="撤销 (Ctrl+Z)" disabled>撤销</button>
+          <button class="im-tool" id="imRedo" title="重做 (Ctrl+Y)" disabled>重做</button>
+          <button class="im-tool" id="imInv" title="反选遮罩">反选</button>
+          <button class="im-tool" id="imClr" title="清空遮罩">清空</button>
+        </div>
+      </div>
+      <div class="im-stage" id="imStage">
+        <div class="im-vp" id="imVp">
+          <div class="im-cv-wrap" id="imWrap" style="width:${W}px;height:${H}px">
+            <canvas id="imBase" width="${W}" height="${H}"></canvas>
+            <canvas id="imMask" width="${W}" height="${H}" style="opacity:0.58"></canvas>
+            <canvas id="imPrev" width="${W}" height="${H}" style="pointer-events:none"></canvas>
+          </div>
+        </div>
+        <div class="im-hint">画成闭合圈会自动填满内部 · 滚轮缩放 · 空格/中键拖动视图 · [ / ] 调笔刷 · Ctrl+Z 撤销</div>
+        <div class="im-zoom">
+          <button id="imZOut" title="缩小">−</button>
+          <span id="imZV">100%</span>
+          <button id="imZIn" title="放大">+</button>
+          <button id="imZFit" title="适应窗口">适应</button>
+        </div>
+      </div>
+      <div class="im-foot">
+        ${slotKey === 'pics' ? `<label class="im-chk"><input type="checkbox" id="imSetCanvas" ${defaultSetCanvas ? 'checked' : ''}>保存时自动将此图设为局部重绘底图并传入 tela</label>` : '<span class="im-sub">保存后自动更新重绘遮罩并传入 tela</span>'}
+        <span class="grow"></span>
+        <button class="gbtn" id="imCancel">取消</button>
+        <button class="pbtn" id="imSave">保存遮罩并应用</button>
+      </div>
+    </div>`;
+    bindHeader();
+
+    const stage = $('#imStage', modal), vp = $('#imVp', modal);
+    const baseCv = $('#imBase', modal), maskCv = $('#imMask', modal), prevCv = $('#imPrev', modal);
+    const bCtx = baseCv.getContext('2d'), mCtx = maskCv.getContext('2d', { willReadFrequently: true }), pCtx = prevCv.getContext('2d');
+    const szInput = $('#imSz', modal), opInput = $('#imOp', modal);
+    bCtx.drawImage(curImg, 0, 0, W, H);
+    rangeFill(szInput);
+    rangeFill(opInput);
+
+    let tool = 'brush', autoCloseFill = true, brushSz = +szInput.value, zoom = 1, panX = 0, panY = 0;
+    let spaceDown = false, drawing = false, panning = false, rectStart = null, lastPt = null, panOrigin = null;
+    const hist = []; let hIdx = -1;
+    const MASK_COLOR = '#ff2a7a';
+
+    function pushHist() {
+      hist.splice(hIdx + 1);
+      hist.push(mCtx.getImageData(0, 0, W, H));
+      if (hist.length > 26) hist.shift();
+      hIdx = hist.length - 1;
+      syncHistBtns();
+    }
+    function syncHistBtns() {
+      const u = $('#imUndo', modal), r = $('#imRedo', modal);
+      if (u) u.disabled = hIdx <= 0;
+      if (r) r.disabled = hIdx >= hist.length - 1;
+    }
+    function applyView() {
+      vp.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+      $('#imZV', modal).textContent = Math.round(zoom * 100) + '%';
+    }
+    function fitView() {
+      const r = stage.getBoundingClientRect();
+      const pad = 44;
+      zoom = Math.max(0.08, Math.min((r.width - pad * 2) / W, (r.height - pad * 2) / H, 1.5));
+      panX = (r.width - W * zoom) / 2;
+      panY = (r.height - H * zoom) / 2;
+      applyView();
+    }
+    function clientToImg(cx, cy) {
+      const r = stage.getBoundingClientRect();
+      return { x: (cx - r.left - panX) / zoom, y: (cy - r.top - panY) / zoom };
+    }
+    function drawStroke(a, b) {
+      mCtx.save();
+      mCtx.lineCap = 'round';
+      mCtx.lineJoin = 'round';
+      mCtx.lineWidth = brushSz;
+      if (tool === 'erase') {
+        mCtx.globalCompositeOperation = 'destination-out';
+        mCtx.strokeStyle = 'rgba(0,0,0,1)';
+      } else {
+        mCtx.globalCompositeOperation = 'source-over';
+        mCtx.strokeStyle = MASK_COLOR;
+      }
+      mCtx.beginPath();
+      mCtx.moveTo(a.x, a.y);
+      mCtx.lineTo(b.x, b.y);
+      mCtx.stroke();
+      mCtx.restore();
+    }
+    function updateCursor(e) {
+      if (mode !== 'mask' || panning || spaceDown || tool === 'rect') { cursorEl.style.display = 'none'; return; }
+      const r = stage.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) { cursorEl.style.display = 'none'; return; }
+      const d = Math.max(6, brushSz * zoom);
+      cursorEl.style.display = 'block';
+      cursorEl.classList.toggle('erase', tool === 'erase');
+      cursorEl.style.width = d + 'px';
+      cursorEl.style.height = d + 'px';
+      cursorEl.style.left = e.clientX + 'px';
+      cursorEl.style.top = e.clientY + 'px';
+    }
+
+    if (curMask && (slotKey === 'canvas' || sameAsCanvas)) {
+      try {
+        const mim = await loadImgEl(fileUrl(curMask.path));
+        if (mode !== 'mask') return;
+        const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H;
+        const tCtx = tmp.getContext('2d');
+        tCtx.drawImage(mim, 0, 0, W, H);
+        const srcData = tCtx.getImageData(0, 0, W, H).data;
+        const dst = mCtx.createImageData(W, H), d = dst.data;
+        for (let i = 0; i < srcData.length; i += 4) {
+          const lum = srcData[i] * 0.299 + srcData[i + 1] * 0.587 + srcData[i + 2] * 0.114;
+          if (lum > 12) { d[i] = 255; d[i + 1] = 42; d[i + 2] = 122; d[i + 3] = Math.round(lum); }
+        }
+        mCtx.putImageData(dst, 0, 0);
+      } catch (e) { /* 忽略旧遮罩载入失败 */ }
+    }
+    pushHist();
+    requestAnimationFrame(fitView);
+
+    modal.querySelectorAll('[data-mt]').forEach(b => b.onclick = () => {
+      tool = b.dataset.mt;
+      modal.querySelectorAll('[data-mt]').forEach(x => x.classList.toggle('on', x === b));
+      stage.style.cursor = tool === 'rect' ? 'crosshair' : 'none';
+    });
+    $('#imAutoFill', modal).onclick = e => {
+      autoCloseFill = !autoCloseFill;
+      e.currentTarget.classList.toggle('on', autoCloseFill);
+    };
+    stage.style.cursor = 'none';
+    szInput.oninput = e => { brushSz = +e.target.value; rangeFill(szInput); $('#imSzV', modal).textContent = brushSz + 'px'; };
+    opInput.oninput = e => { const v = +e.target.value; rangeFill(opInput); maskCv.style.opacity = (v / 100).toFixed(2); $('#imOpV', modal).textContent = v + '%'; };
+    $('#imUndo', modal).onclick = () => { if (hIdx > 0) { hIdx--; mCtx.putImageData(hist[hIdx], 0, 0); syncHistBtns(); } };
+    $('#imRedo', modal).onclick = () => { if (hIdx < hist.length - 1) { hIdx++; mCtx.putImageData(hist[hIdx], 0, 0); syncHistBtns(); } };
+    $('#imClr', modal).onclick = () => { mCtx.clearRect(0, 0, W, H); pushHist(); };
+    $('#imInv', modal).onclick = () => {
+      const id = mCtx.getImageData(0, 0, W, H), d = id.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const a = 255 - d[i + 3];
+        if (a > 0) { d[i] = 255; d[i + 1] = 42; d[i + 2] = 122; d[i + 3] = a; } else d[i + 3] = 0;
+      }
+      mCtx.putImageData(id, 0, 0);
+      pushHist();
+    };
+    $('#imZFit', modal).onclick = fitView;
+    $('#imZIn', modal).onclick = () => { const r = stage.getBoundingClientRect(); zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); };
+    $('#imZOut', modal).onclick = () => { const r = stage.getBoundingClientRect(); zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); };
+
+    function zoomAt(factor, cx, cy) {
+      const r = stage.getBoundingClientRect();
+      const nz = Math.max(0.06, Math.min(8, zoom * factor));
+      const ix = (cx - r.left - panX) / zoom, iy = (cy - r.top - panY) / zoom;
+      zoom = nz;
+      panX = cx - r.left - ix * zoom;
+      panY = cy - r.top - iy * zoom;
+      applyView();
+    }
+    stage.addEventListener('wheel', e => {
+      e.preventDefault();
+      zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX, e.clientY);
+      updateCursor(e);
+    }, { passive: false });
+
+    stage.addEventListener('pointerdown', e => {
+      if (e.button === 1 || spaceDown) {
+        panning = true;
+        panOrigin = { x: e.clientX - panX, y: e.clientY - panY };
+        stage.style.cursor = 'grabbing';
+        stage.setPointerCapture(e.pointerId);
+        cursorEl.style.display = 'none';
+        return;
+      }
+      if (e.button !== 0) return;
+      drawing = true;
+      stage.setPointerCapture(e.pointerId);
+      const pt = clientToImg(e.clientX, e.clientY);
+      if (tool === 'rect') {
+        rectStart = pt;
+      } else {
+        lastPt = pt;
+        drawStroke(pt, { x: pt.x + 0.01, y: pt.y + 0.01 });
+      }
+    });
+    stage.addEventListener('pointermove', e => {
+      updateCursor(e);
+      if (panning && panOrigin) {
+        panX = e.clientX - panOrigin.x;
+        panY = e.clientY - panOrigin.y;
+        applyView();
+        return;
+      }
+      if (!drawing) return;
+      const pt = clientToImg(e.clientX, e.clientY);
+      if (tool === 'rect' && rectStart) {
+        pCtx.clearRect(0, 0, W, H);
+        pCtx.fillStyle = 'rgba(255,42,122,0.42)';
+        pCtx.strokeStyle = '#fff';
+        pCtx.lineWidth = Math.max(1.5, 2 / zoom);
+        const rx = Math.min(rectStart.x, pt.x), ry = Math.min(rectStart.y, pt.y);
+        const rw = Math.abs(pt.x - rectStart.x), rh = Math.abs(pt.y - rectStart.y);
+        pCtx.fillRect(rx, ry, rw, rh);
+        pCtx.strokeRect(rx, ry, rw, rh);
+      } else if (lastPt) {
+        drawStroke(lastPt, pt);
+        lastPt = pt;
+      }
+    });
+    function endPointer(e) {
+      if (panning) {
+        panning = false; panOrigin = null;
+        stage.style.cursor = spaceDown ? 'grab' : (tool === 'rect' ? 'crosshair' : 'none');
+        return;
+      }
+      if (!drawing) return;
+      drawing = false;
+      if (tool === 'rect' && rectStart) {
+        const pt = clientToImg(e.clientX, e.clientY);
+        pCtx.clearRect(0, 0, W, H);
+        const rx = Math.min(rectStart.x, pt.x), ry = Math.min(rectStart.y, pt.y);
+        const rw = Math.abs(pt.x - rectStart.x), rh = Math.abs(pt.y - rectStart.y);
+        if (rw > 1 && rh > 1) {
+          mCtx.save();
+          mCtx.globalCompositeOperation = 'source-over';
+          mCtx.fillStyle = MASK_COLOR;
+          mCtx.fillRect(rx, ry, rw, rh);
+          mCtx.restore();
+          pushHist();
+        }
+        rectStart = null;
+      } else {
+        lastPt = null;
+        if (tool === 'brush' && autoCloseFill && hist[hIdx]) {
+          fillNewlyEnclosedMask(mCtx, W, H, hist[hIdx]);
+        }
+        pushHist();
+      }
+    }
+    stage.addEventListener('pointerup', endPointer);
+    stage.addEventListener('pointercancel', endPointer);
+    stage.addEventListener('pointerleave', () => { cursorEl.style.display = 'none'; });
+
+    const onKeyDown = e => {
+      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); spaceDown = true; stage.style.cursor = 'grab'; cursorEl.style.display = 'none'; }
+      else if (e.key === 'Escape') close();
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) $('#imRedo', modal).click(); else $('#imUndo', modal).click(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); $('#imRedo', modal).click(); }
+      else if (e.key === '[') { brushSz = Math.max(4, Math.round(brushSz * 0.85)); szInput.value = brushSz; rangeFill(szInput); $('#imSzV', modal).textContent = brushSz + 'px'; }
+      else if (e.key === ']') { brushSz = Math.min(+szInput.max, Math.round(brushSz * 1.18 + 1)); szInput.value = brushSz; rangeFill(szInput); $('#imSzV', modal).textContent = brushSz + 'px'; }
+    };
+    const onKeyUp = e => {
+      if (e.code === 'Space') { spaceDown = false; stage.style.cursor = tool === 'rect' ? 'crosshair' : 'none'; }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keyup', onKeyUp);
+    modeCleanup = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keyup', onKeyUp);
+      cursorEl.style.display = 'none';
+    };
+
+    $('#imCancel', modal).onclick = close;
+    $('#imSave', modal).onclick = async () => {
+      const btn = $('#imSave', modal);
+      btn.disabled = true; btn.textContent = '保存中…';
+      try {
+        const out = document.createElement('canvas'); out.width = W; out.height = H;
+        const oCtx = out.getContext('2d');
+        const src = mCtx.getImageData(0, 0, W, H).data;
+        const dst = oCtx.createImageData(W, H), d = dst.data;
+        let painted = 0;
+        for (let i = 0; i < src.length; i += 4) {
+          const a = src[i + 3];
+          if (a > 0) painted++;
+          d[i] = d[i + 1] = d[i + 2] = a;
+          d[i + 3] = 255;
+        }
+        if (!painted) {
+          btn.disabled = false; btn.textContent = '保存遮罩并应用';
+          return toast('还没涂抹任何遮罩区域，请先用画笔或矩形框选要重绘的地方', 'err');
+        }
+        oCtx.putImageData(dst, 0, 0);
+        const stem = (curItem.name || 'image').replace(/\.[^.]+$/, '');
+        const uploaded = await uploadCachePng(out, `mask_${stem}.png`);
+        const setCanvas = slotKey === 'canvas' || ($('#imSetCanvas', modal) && $('#imSetCanvas', modal).checked);
+        if (setCanvas && slotKey === 'pics') {
+          s.assets.canvas = [{ path: curItem.path, name: curItem.name, kind: 'image', meta: curItem.meta, poster: curItem.poster || null, origin: curItem.origin || 'upload' }];
+        }
+        s.assets.mask = [uploaded];
+        inpOf(s).mode = 'mask';
+        save(); renderAll();
+        toast('遮罩已保存并自动传入局部重绘（白色区域将重绘）', 'ok', 3600);
+        close();
+      } catch (err) {
+        btn.disabled = false; btn.textContent = '保存遮罩并应用';
+        toast('保存遮罩失败：' + err.message, 'err');
+      }
+    };
+  }
+
+  // -------------------- 模式 2：Windows 画图式纯蓝画布扩图 --------------------
+  function mountOutpaintMode() {
+    const W = oW, H = oH;
+    const initPad = curItem._expandState || { padL: 0, padT: 0, padR: 0, padB: 0 };
+    let padL = Math.max(0, Math.round(+initPad.padL || 0));
+    let padT = Math.max(0, Math.round(+initPad.padT || 0));
+    let padR = Math.max(0, Math.round(+initPad.padR || 0));
+    let padB = Math.max(0, Math.round(+initPad.padB || 0));
+
+    modal.innerHTML = `<div class="im-box" role="dialog" aria-modal="true">
+      ${headerHtml(`原图 ${W} × ${H}`, curItem._origAsset ? '<button class="im-tool" id="opRestoreOrig" title="放弃扩图，恢复为未外扩的原图">恢复原图</button>' : '')}
+      <div class="im-bar">
+        <div class="im-grp">
+          <button class="im-tool" data-op-r="16:9">16:9</button>
+          <button class="im-tool" data-op-r="9:16">9:16</button>
+          <button class="im-tool" data-op-r="4:3">4:3</button>
+          <button class="im-tool" data-op-r="3:4">3:4</button>
+          <button class="im-tool" data-op-r="1:1">1:1</button>
+        </div>
+        <span class="im-sep"></span>
+        <div class="im-grp">
+          <button class="im-tool" data-op-pct="0.2">+20%</button>
+          <button class="im-tool" data-op-pct="0.5">+50%</button>
+          <button class="im-tool" id="opCenter" title="把原图居中放到当前蓝色画布内">居中</button>
+          <button class="im-tool" id="opReset" title="清空所有外扩边界">重置</button>
+        </div>
+        <span class="im-sep"></span>
+        <div class="im-num-grp">
+          <label class="im-num">左<input type="number" id="opL" min="0" step="16" value="${padL}"></label>
+          <label class="im-num">右<input type="number" id="opR" min="0" step="16" value="${padR}"></label>
+          <label class="im-num">上<input type="number" id="opT" min="0" step="16" value="${padT}"></label>
+          <label class="im-num">下<input type="number" id="opB" min="0" step="16" value="${padB}"></label>
+        </div>
+      </div>
+      <div class="im-stage" id="opStage">
+        <div class="im-vp" id="opVp">
+          <div class="op-canvas" id="opCanvas">
+            <div class="op-orig" id="opOrig" title="拖动调整原图在蓝色画布中的位置">
+              <img src="${fileUrl(origItem.path)}" alt="" draggable="false">
+            </div>
+            <div class="op-h" data-dir="nw"></div>
+            <div class="op-h" data-dir="n"></div>
+            <div class="op-h" data-dir="ne"></div>
+            <div class="op-h" data-dir="w"></div>
+            <div class="op-h" data-dir="e"></div>
+            <div class="op-h" data-dir="sw"></div>
+            <div class="op-h" data-dir="s"></div>
+            <div class="op-h" data-dir="se"></div>
+          </div>
+        </div>
+        <div class="im-hint">拖动四周 8 个白点调整纯蓝外扩边界 · 直接拖动原图调整位置 · 滚轮缩放 · 拖空白处平移视图</div>
+        <div class="im-zoom">
+          <button id="opZOut" title="缩小">−</button>
+          <span id="opZV">100%</span>
+          <button id="opZIn" title="放大">+</button>
+          <button id="opZFit" title="适应窗口">适应</button>
+        </div>
+      </div>
+      <div class="im-foot">
+        <span class="im-sub">外扩填充色：纯蓝 <code>#0000FF</code></span>
+        <span class="grow"></span>
+        <button class="gbtn" id="opCancel">取消</button>
+        <button class="gbtn" id="opSaveInpaint" title="保存纯蓝扩图并同时设为局部重绘底图 + 自动生成外扩白色遮罩">应用并设为底图+遮罩</button>
+        <button class="pbtn" id="opSave">${slotKey === 'canvas' ? '保存并更新底图' : '保存并更新参考图'}</button>
+      </div>
+    </div>`;
+    bindHeader();
+
+    const stage = $('#opStage', modal), vp = $('#opVp', modal);
+    const opCanvas = $('#opCanvas', modal), opOrig = $('#opOrig', modal);
+    const inL = $('#opL', modal), inR = $('#opR', modal), inT = $('#opT', modal), inB = $('#opB', modal);
+
+    let zoom = 1, panX = 0, panY = 0;
+    let drag = null;
+
+    function syncLayout(syncInputs = true) {
+      const cw = W + padL + padR, ch = H + padT + padB;
+      opCanvas.style.width = cw + 'px';
+      opCanvas.style.height = ch + 'px';
+      opOrig.style.left = padL + 'px';
+      opOrig.style.top = padT + 'px';
+      opOrig.style.width = W + 'px';
+      opOrig.style.height = H + 'px';
+      vp.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+      $('#opZV', modal).textContent = Math.round(zoom * 100) + '%';
+      $('#imHeadSub', modal).textContent = `原图 ${W} × ${H} → 画布 ${cw} × ${ch}`;
+      if (syncInputs) {
+        inL.value = padL; inR.value = padR; inT.value = padT; inB.value = padB;
+      }
+    }
+    function fitView(extraMargin = true) {
+      const r = stage.getBoundingClientRect();
+      const cw = W + padL + padR, ch = H + padT + padB;
+      const factor = extraMargin && padL === 0 && padR === 0 && padT === 0 && padB === 0 ? 0.62 : 0.82;
+      zoom = Math.max(0.06, Math.min((r.width * factor) / cw, (r.height * factor) / ch, 1.2));
+      panX = (r.width - cw * zoom) / 2;
+      panY = (r.height - ch * zoom) / 2;
+      syncLayout();
+    }
+    function zoomAt(factor, cx, cy) {
+      const r = stage.getBoundingClientRect();
+      const nz = Math.max(0.05, Math.min(6, zoom * factor));
+      const ix = (cx - r.left - panX) / zoom, iy = (cy - r.top - panY) / zoom;
+      zoom = nz;
+      panX = cx - r.left - ix * zoom;
+      panY = cy - r.top - iy * zoom;
+      syncLayout(false);
+    }
+    requestAnimationFrame(() => fitView(true));
+
+    modal.querySelectorAll('.op-h').forEach(h => {
+      h.addEventListener('pointerdown', e => {
+        e.stopPropagation();
+        e.preventDefault();
+        drag = {
+          mode: 'handle', dir: h.dataset.dir,
+          sx: e.clientX, sy: e.clientY,
+          padL, padT, padR, padB, panX, panY,
+        };
+        stage.setPointerCapture(e.pointerId);
+      });
+    });
+    opOrig.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+      drag = { mode: 'move', sx: e.clientX, sy: e.clientY, padL, padT, padR, padB };
+      stage.setPointerCapture(e.pointerId);
+    });
+    stage.addEventListener('pointerdown', e => {
+      if (drag) return;
+      if (e.button === 0 || e.button === 1) {
+        drag = { mode: 'pan', sx: e.clientX, sy: e.clientY, panX, panY };
+        stage.style.cursor = 'grabbing';
+        stage.setPointerCapture(e.pointerId);
+      }
+    });
+    stage.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const dx = (e.clientX - drag.sx) / zoom;
+      const dy = (e.clientY - drag.sy) / zoom;
+      if (drag.mode === 'pan') {
+        panX = drag.panX + (e.clientX - drag.sx);
+        panY = drag.panY + (e.clientY - drag.sy);
+        syncLayout(false);
+      } else if (drag.mode === 'move') {
+        const totX = drag.padL + drag.padR, totY = drag.padT + drag.padB;
+        if (totX > 0) {
+          padL = Math.round(Math.max(0, Math.min(totX, drag.padL + dx)));
+          padR = totX - padL;
+        }
+        if (totY > 0) {
+          padT = Math.round(Math.max(0, Math.min(totY, drag.padT + dy)));
+          padB = totY - padT;
+        }
+        syncLayout();
+      } else if (drag.mode === 'handle') {
+        const dir = drag.dir;
+        if (dir.includes('e')) padR = Math.max(0, Math.round(drag.padR + dx));
+        if (dir.includes('s')) padB = Math.max(0, Math.round(drag.padB + dy));
+        if (dir.includes('w')) {
+          const nextL = Math.max(0, Math.round(drag.padL - dx));
+          panX = drag.panX - (nextL - drag.padL) * zoom;
+          padL = nextL;
+        }
+        if (dir.includes('n')) {
+          const nextT = Math.max(0, Math.round(drag.padT - dy));
+          panY = drag.panY - (nextT - drag.padT) * zoom;
+          padT = nextT;
+        }
+        syncLayout();
+      }
+    });
+    const endDrag = () => { if (!drag) return; drag = null; stage.style.cursor = ''; };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('wheel', e => {
+      e.preventDefault();
+      zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX, e.clientY);
+    }, { passive: false });
+
+    modal.querySelectorAll('[data-op-r]').forEach(b => b.onclick = () => {
+      const [rw, rh] = b.dataset.opR.split(':').map(Number);
+      const targetAr = rw / rh, curAr = W / H;
+      let cw = W, ch = H;
+      if (targetAr > curAr) cw = Math.round(H * targetAr);
+      else ch = Math.round(W / targetAr);
+      const ex = Math.max(0, cw - W), ey = Math.max(0, ch - H);
+      padL = Math.floor(ex / 2); padR = ex - padL;
+      padT = Math.floor(ey / 2); padB = ey - padT;
+      fitView(false);
+    });
+    modal.querySelectorAll('[data-op-pct]').forEach(b => b.onclick = () => {
+      const p = +b.dataset.opPct;
+      const dx = Math.round(W * p / 2), dy = Math.round(H * p / 2);
+      padL += dx; padR += dx; padT += dy; padB += dy;
+      fitView(false);
+    });
+    $('#opCenter', modal).onclick = () => {
+      const tx = padL + padR, ty = padT + padB;
+      padL = Math.floor(tx / 2); padR = tx - padL;
+      padT = Math.floor(ty / 2); padB = ty - padT;
+      syncLayout();
+    };
+    $('#opReset', modal).onclick = () => { padL = padT = padR = padB = 0; fitView(true); };
+    for (const [el, setter] of [[inL, v => padL = v], [inR, v => padR = v], [inT, v => padT = v], [inB, v => padB = v]]) {
+      el.oninput = () => { setter(Math.max(0, Math.round(+el.value || 0))); syncLayout(false); };
+    }
+    $('#opZFit', modal).onclick = () => fitView(false);
+    $('#opZIn', modal).onclick = () => { const r = stage.getBoundingClientRect(); zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); };
+    $('#opZOut', modal).onclick = () => { const r = stage.getBoundingClientRect(); zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); };
+
+    const onKey = e => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    modeCleanup = () => document.removeEventListener('keydown', onKey);
+
+    $('#opCancel', modal).onclick = close;
+    if ($('#opRestoreOrig', modal)) {
+      $('#opRestoreOrig', modal).onclick = () => {
+        s.assets[slotKey][idx] = { ...origItem };
+        save(); renderAll();
+        toast('已恢复为原图', 'ok');
+        close();
+      };
+    }
+
+    async function doSave(withInpaint) {
+      const btn1 = $('#opSave', modal), btn2 = $('#opSaveInpaint', modal);
+      btn1.disabled = btn2.disabled = true;
+      try {
+        const cw = W + padL + padR, ch = H + padT + padB;
+        if (cw > 8192 || ch > 8192) throw new Error('画布尺寸超过 8192px，请适当缩小外扩边界');
+        const out = document.createElement('canvas'); out.width = cw; out.height = ch;
+        const ctx = out.getContext('2d');
+        ctx.fillStyle = '#0000ff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(origImg, padL, padT, W, H);
+        const stem = (origItem.name || 'image').replace(/\.[^.]+$/, '');
+        const uploaded = await uploadCachePng(out, `expand_${stem}.png`);
+        uploaded._origAsset = { path: origItem.path, name: origItem.name, kind: 'image', meta: origItem.meta, poster: origItem.poster || null, origin: origItem.origin || 'upload' };
+        uploaded._expandState = { padL, padT, padR, padB };
+        if (curItem.promptOnly) uploaded.promptOnly = true;
+        s.assets[slotKey][idx] = uploaded;
+
+        if (withInpaint) {
+          const mcv = document.createElement('canvas'); mcv.width = cw; mcv.height = ch;
+          const mctx = mcv.getContext('2d');
+          mctx.fillStyle = '#ffffff';
+          mctx.fillRect(0, 0, cw, ch);
+          mctx.fillStyle = '#000000';
+          mctx.fillRect(padL, padT, W, H);
+          const maskUp = await uploadCachePng(mcv, `outpaint_mask_${stem}.png`);
+          s.assets.canvas = [{ ...uploaded }];
+          s.assets.mask = [maskUp];
+          inpOf(s).mode = 'mask';
+        }
+        save(); renderAll();
+        toast(withInpaint
+          ? `扩图已保存（${cw}×${ch}）并同步设为底图 + 外扩遮罩`
+          : `扩图已保存（${cw}×${ch}），外扩区域已填充纯蓝`, 'ok', 3600);
+        close();
+      } catch (err) {
+        btn1.disabled = btn2.disabled = false;
+        toast('保存扩图失败：' + err.message, 'err');
+      }
+    }
+    $('#opSave', modal).onclick = () => doSave(false);
+    $('#opSaveInpaint', modal).onclick = () => doSave(true);
+  }
+
+  renderMode(mode);
+}
+
+

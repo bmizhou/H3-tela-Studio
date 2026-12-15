@@ -2498,34 +2498,62 @@ def _merge_relay_videos(entries, out):
     return str(out)
 
 
-def _build_sandwich_canvas_and_mask(src_mp4, w, h, clip_start, lead_f, bad_f, tail_f, total_f, jid):
-    """坏段局部夹心重绘：截取 [clip_start, clip_start + total_f/24] 作为底片，生成黑(前缓冲)-白(坏段)-黑(后缓冲)时间轴遮罩。"""
+def _build_sandwich_canvas_and_mask(src_mp4, w, h, clip_start, lead_f, bad_f, tail_f, total_f, jid, mid_src_mp4=None, mid_start=None):
+    """坏段局部夹心重绘：截取 [clip_start, clip_start + total_f/24] 作为底片，生成黑(前缓冲)-白(坏段)-黑(后缓冲)时间轴遮罩；可选用原片替换中间坏段底片。"""
     w = max(64, int(w) - int(w) % 2)
     h = max(64, int(h) - int(h) % 2)
     canvas = CACHE / f"repair_canvas_{jid[:8]}.mp4"
     mask = CACHE / f"repair_mask_{jid[:8]}.mp4"
     canvas.unlink(missing_ok=True)
     mask.unlink(missing_ok=True)
-    pad_dur = max(1.0, (total_f + 24) / 24.0)
-    fc_canvas = (
-        f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,"
-        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-        f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
-        f"trim=end_frame={total_f},setpts=PTS-STARTPTS[v]"
-    )
-    r1 = run(["ffmpeg", "-y", "-v", "error", "-ss", f"{float(clip_start):.3f}", "-t", f"{pad_dur:.3f}", "-i", str(src_mp4),
-              "-filter_complex", fc_canvas, "-map", "[v]", "-r", "24",
-              "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(canvas)], timeout=600)
+    rem_bad = max(1, min(bad_f, total_f - lead_f))
+    rem_tail = max(0, total_f - lead_f - rem_bad)
+    use_mid = bool(mid_src_mp4 and Path(str(mid_src_mp4)).is_file() and mid_start is not None)
+    if use_mid:
+        c_inputs, c_parts, c_labels = [], [], []
+        idx = 0
+        if lead_f > 0:
+            ld = max(0.5, (lead_f + 12) / 24.0)
+            c_inputs += ["-ss", f"{float(clip_start):.3f}", "-t", f"{ld:.3f}", "-i", str(src_mp4)]
+            c_parts.append(f"[{idx}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration={ld:.3f},trim=end_frame={lead_f},setpts=PTS-STARTPTS[c0]")
+            c_labels.append("[c0]")
+            idx += 1
+        md = max(0.5, (rem_bad + 12) / 24.0)
+        c_inputs += ["-ss", f"{max(0.0, float(mid_start)):.3f}", "-t", f"{md:.3f}", "-i", str(mid_src_mp4)]
+        c_parts.append(f"[{idx}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration={md:.3f},trim=end_frame={rem_bad},setpts=PTS-STARTPTS[c1]")
+        c_labels.append("[c1]")
+        idx += 1
+        if rem_tail > 0:
+            td = max(0.5, (rem_tail + 12) / 24.0)
+            tail_ss = float(clip_start) + (lead_f + rem_bad) / 24.0
+            c_inputs += ["-ss", f"{tail_ss:.3f}", "-t", f"{td:.3f}", "-i", str(src_mp4)]
+            c_parts.append(f"[{idx}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration={td:.3f},trim=end_frame={rem_tail},setpts=PTS-STARTPTS[c2]")
+            c_labels.append("[c2]")
+        if len(c_labels) == 1:
+            fc_canvas = c_parts[0].replace("[c1]", "[v]")
+        else:
+            fc_canvas = ";".join(c_parts) + f";{''.join(c_labels)}concat=n={len(c_labels)}:v=1:a=0,trim=end_frame={total_f},setpts=PTS-STARTPTS[v]"
+        r1 = run(["ffmpeg", "-y", "-v", "error", *c_inputs, "-filter_complex", fc_canvas, "-map", "[v]", "-r", "24",
+                  "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(canvas)], timeout=600)
+    else:
+        pad_dur = max(1.0, (total_f + 24) / 24.0)
+        fc_canvas = (
+            f"[0:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+            f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
+            f"trim=end_frame={total_f},setpts=PTS-STARTPTS[v]"
+        )
+        r1 = run(["ffmpeg", "-y", "-v", "error", "-ss", f"{float(clip_start):.3f}", "-t", f"{pad_dur:.3f}", "-i", str(src_mp4),
+                  "-filter_complex", fc_canvas, "-map", "[v]", "-r", "24",
+                  "-c:v", "libx264", "-crf", "8", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(canvas)], timeout=600)
     if not canvas.exists() or canvas.stat().st_size == 0:
         raise RuntimeError(f"局部修补生成底片失败：{r1.stderr.decode('utf-8', 'replace')[-200:]}")
     parts, labels = [], []
     if lead_f > 0:
         parts.append(f"color=c=black:s={w}x{h}:r=24:d={(lead_f + 4) / 24.0:.3f},trim=end_frame={lead_f},setpts=PTS-STARTPTS[m0]")
         labels.append("[m0]")
-    rem_bad = max(1, min(bad_f, total_f - lead_f))
     parts.append(f"color=c=white:s={w}x{h}:r=24:d={(rem_bad + 4) / 24.0:.3f},trim=end_frame={rem_bad},setpts=PTS-STARTPTS[m1]")
     labels.append("[m1]")
-    rem_tail = max(0, total_f - lead_f - rem_bad)
     if rem_tail > 0:
         parts.append(f"color=c=black:s={w}x{h}:r=24:d={(rem_tail + 4) / 24.0:.3f},trim=end_frame={rem_tail},setpts=PTS-STARTPTS[m2]")
         labels.append("[m2]")
@@ -2755,6 +2783,7 @@ def make_repair_job(src, body):
             "denoise": denoise,
             "ref_video": ref_vid if (ref_vid and Path(ref_vid).is_file()) else "",
             "ref_offset": ref_offset,
+            "use_ref_canvas": bool(body.get("use_ref_canvas")),
         },
     }
 
@@ -3482,9 +3511,15 @@ def run_job(job):
                 job["progress"] = 0
                 job["preview_step"] = 0
                 job["stage"] = f"准备夹心遮罩{tag}"
+                use_ext_ref = bool(ref_vid and Path(ref_vid).is_file())
+                use_ref_canvas = bool(rp.get("use_ref_canvas") and use_ext_ref)
+                mid_start = max(0.0, min(max(0.0, ref_dur - 0.2), ref_offset + seg["start"])) if use_ref_canvas else None
+                if use_ref_canvas:
+                    log(f"局部夹心重绘{tag}：中间坏段底片已替换为原片 ({mid_start:.1f}s 起)")
                 canvas_mp4, mask_mp4 = _build_sandwich_canvas_and_mask(
                     cur_video, rp["width"], rp["height"], seg["clip_start"],
-                    seg["lead_f"], seg["bad_f"], seg["tail_f"], seg["total_f"], f"{job['id']}_s{seg_i}"
+                    seg["lead_f"], seg["bad_f"], seg["tail_f"], seg["total_f"], f"{job['id']}_s{seg_i}",
+                    mid_src_mp4=(ref_vid if use_ref_canvas else None), mid_start=mid_start,
                 )
                 seg_temps = [canvas_mp4, mask_mp4]
                 seg_req = copy.deepcopy(req)
@@ -3497,7 +3532,6 @@ def run_job(job):
                     seg_req["cfg"] = 1
                     seg_req.pop("prompt_neg", None)
                 seg_refs = list(base_refs)
-                use_ext_ref = bool(ref_vid and Path(ref_vid).is_file())
                 guide_src = ref_vid if use_ext_ref else cur_video
                 guide_dur = ref_dur if use_ext_ref else float(rp["orig_dur"])
                 guide_off = ref_offset if use_ext_ref else 0.0
@@ -4307,7 +4341,8 @@ class Handler(BaseHTTPRequestHandler):
                     r = run(cmd, timeout=600)
                     if not out_path.is_file():
                         raise RuntimeError(f"第 {k} 段切分失败：" + r.stderr.decode("utf-8", "replace")[-180:])
-                    disp = f"{base_stem}_镜头{seg['idx']:02d}_{seg['start']:.1f}-{seg['end']:.1f}s.mp4"
+                    seg_prefix = "分段" if body.get("prefix") == "分段" else "镜头"
+                    disp = f"{base_stem}_{seg_prefix}{seg['idx']:02d}_{seg['start']:.1f}-{seg['end']:.1f}s.mp4"
                     asset = register_input(out_path, disp, "video", origin="scene_cut")
                     out_assets.append(asset)
                     with CUTSPLIT_LOCK:
@@ -4576,6 +4611,7 @@ class Handler(BaseHTTPRequestHandler):
                 "denoise": denoise,
                 "ref_video": ref_vid,
                 "ref_offset": float(repair_in.get("ref_offset") or 0.0),
+                "use_ref_canvas": bool(repair_in.get("use_ref_canvas")),
             }
         stitch_spec = None
         stitch_in = body.get("stitch") if isinstance(body.get("stitch"), dict) else None

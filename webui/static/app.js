@@ -416,7 +416,7 @@ const TABS = {
     slots: [
       { key: 'pics', label: '参考图（人物/场景）', kind: 'image', multi: true, optional: true, tip: '可选，按顺序对应 <Picture 1>、<Picture 2>…；重绘坏段时锁定人物长相、服装或场景风格' },
       { key: 'video', label: '待修补视频', kind: 'video', tip: '必选：导入任意需要局部修补的视频，在中间时间轴框选坏段，自动加前后缓冲重绘并拼回原片' },
-      { key: 'refvid', label: '动作参考视频', kind: 'video', single: true, optional: true, tip: '可选：对应 <Video 1>，可放原动作参考视频或人物模糊/骨架预处理视频，会自动截取与缓冲段对齐的片段' },
+      { key: 'refvid', label: '原片 / 动作参考视频', kind: 'video', single: true, optional: true, tip: '可选：对应 <Video 1>，可放未受损原片、原动作参考或人物模糊/骨架预处理视频；开启「中间坏段插入原片重绘」时也会直接用它替换坏段底片' },
     ],
     ckpt: /ref2va_pruned_int8/i, rec: /ref2va/i,
     presets: [
@@ -488,7 +488,7 @@ const DEF = tab => {
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
     shiftV: '', shiftA: '', refSize: '', dials: [], audioWin: { on: false, s: 0, e: '' },
-    repairPad: 1.5, repairDenoise: 1.0,
+    repairPad: 1.5, repairDenoise: 1.0, repairUseOrigCanvas: false,
     stitchSeam: 1.5, stitchPad: 1.0, stitchDenoise: 1.0,
     up: { mode: '', file: '', scale: 1.5, lmode: 'split', s1: '', s2: 1, split: '', denoise: 0.55, pixel: 'relayvsr', detail: '', chain: false, interval: '', cfix: 'lab', tile: 0 },
     cn: { on: false, file: '', strength: 1, start: 0, end: 1, src: 'edges' },
@@ -534,6 +534,7 @@ function fillState(t, src) {
   s.frames = framesFor(s.sec);
   s.repairPad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
   s.repairDenoise = clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+  s.repairUseOrigCanvas = !!s.repairUseOrigCanvas;
   s.stitchSeam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
   s.stitchPad = clamp(Number(s.stitchPad ?? 1.0) || 1.0, 0.3, 3.0);
   s.stitchDenoise = clamp(Number(s.stitchDenoise ?? 1.0) || 1.0, 0.2, 1.0);
@@ -899,6 +900,7 @@ let _fc; const fitCastSoon = () => { cancelAnimationFrame(_fc); _fc = requestAni
 addEventListener('resize', fitCastSoon);
 addEventListener('DOMContentLoaded', () => { try { new ResizeObserver(fitCastSoon).observe($('#assets')); } catch (e) { } });
 // 中间的参考视频 / 待修补视频：没有就是一个上传区，有了就是播放器 + 下面的截取时间轴
+let _gtrimFold = false;
 function guidePane(x, sl, note) {
   const isRep = tab === 'repair';
   const up = (UPLOADING[tab + ':video'] || [])[0];
@@ -916,11 +918,14 @@ function guidePane(x, sl, note) {
   };
   const totSegFrames = isRep && savedSegs.length ? savedSegs.reduce((a, g) => a + segFrameCalc(g.s, g.e), 0) : 0;
   const fr = isRep ? rc.totalF : framesFor(len, d - s), warn = fr > singleMaxF() && !S().winOn;
+  const repStat = isRep ? (savedSegs.length
+    ? `共 ${savedSegs.length} 段 · 缓冲 ±${rc.pad.toFixed(1)}s · 约 ${totSegFrames} 帧`
+    : `坏段 ${secs(len)} · 缓冲 ${rc.clipStart.toFixed(1)}–${rc.clipEnd.toFixed(1)}s (${fr} 帧)`) : lenLabel(len, fr);
   return `<div class="pane gpane" data-drop="${sl.key}"><div class="pane-label"><i></i>${isRep ? (savedSegs.length ? `待修补视频 · 已选 ${savedSegs.length} 个坏段` : `待修补视频 · 坏段 ${s.toFixed(1)}–${e.toFixed(1)}s`) : `参考视频 · ${s.toFixed(1)}–${e.toFixed(1)}s`}${note ? ` · <em>${note}</em>` : ''}</div>
     <div class="gbox">${playerHtml(fileUrl(x.path), `data-guide ${x.poster ? `poster="${fileUrl(x.poster)}"` : ''} muted`)}</div>
-    <div class="gtrim trim">
+    <div class="gtrim trim ${_gtrimFold ? 'compact' : ''}">
       <div class="trim-top"><span class="gname" title="${esc(x.name)}">${ic('scissors', 's')}<b>${esc(x.name)}</b><i>${secs(d)}${m.width ? ` · ${m.width}×${m.height}` : ''}${m.fps ? ` · ${Math.round(m.fps)} fps` : ''}</i></span>
-        <span class="num">${isRep ? (savedSegs.length ? `共 ${savedSegs.length} 段 · 约 ${totSegFrames} 帧` : `坏段 ${secs(len)} · 含缓冲 ${fr} 帧`) : lenLabel(len, fr)}</span></div>
+        <span class="num">${repStat}</span><button type="button" class="gtrim-fold" data-gtrim-fold="1" title="${_gtrimFold ? '展开下方切段与时间轴' : '收起下方时间轴以放大视频画面'}">${_gtrimFold ? '▸ 展开' : '▾ 收起'}</button></div>
       <div class="track" id="track" data-d="${d}">
         ${x.strip ? `<div class="strip"><img src="${fileUrl(x.strip)}" style="width:100%;object-fit:fill"></div>` : ''}
         ${isRep && d > 0 ? savedSegs.map(g => `<div class="sel-saved" style="left:${g.s / d * 100}%;width:${(g.e - g.s) / d * 100}%"></div>`).join('') : ''}
@@ -941,7 +946,6 @@ function guidePane(x, sl, note) {
         <button class="xbtn" data-add="${sl.key}" title="换一段视频">更换</button><button class="xbtn" data-rm="${sl.key}:0" title="移除视频">移除</button>
       </div>
       ${isRep && savedSegs.length ? `<div class="rp-segs">${savedSegs.map((g, i) => `<span class="rp-seg" data-rep-jump="${i}" title="点击跳转到这一段"><b>段 ${i + 1}</b>${g.s.toFixed(1)}–${g.e.toFixed(1)}s<i>(${(g.e - g.s).toFixed(1)}s)</i><button type="button" class="rp-seg-del" data-rep-del="${i}" title="移除">×</button></span>`).join('')}${savedSegs.length > 1 ? `<button type="button" class="xbtn" data-rep-clr="1" style="height:26px;font-size:11.5px">清空</button>` : ''}</div>` : ''}
-      ${isRep ? `<div class="trim-note"><span>${savedSegs.length ? `已选 <b>${savedSegs.length} 个坏段</b>（每段自动加前后 ${rc.pad.toFixed(1)}s 缓冲，合计约 ${totSegFrames} 帧），点击一次生成将依次修补并合并导出 1 份 ${secs(d)} 完整视频。` : `夹心重绘：自动加前后 ${rc.pad.toFixed(1)}s 缓冲 → 实际重绘 <b>${rc.clipStart.toFixed(1)}–${rc.clipEnd.toFixed(1)}s</b>（${rc.totalF} 帧）；可点「+ 加入坏段」一次选多段合并修补。`}</span></div>` : ''}
       ${warn ? `<div class="trim-note warn">${ic('alert', 's')}<span>${winWarnText()}</span></div>` : (!isRep && S().winOn && len > 60.5 ? `<div class="trim-note"><span>已开启长视频分窗口：将拆分为 ${winList(fr, +S().winFrames || 141, +S().winOverlap || WIN_OV).length} 个窗口连续生成。</span></div>` : '')}
     </div></div>`;
 }
@@ -1089,6 +1093,8 @@ function bindTrim() {
   });
   const rClr = $('[data-rep-clr]');
   if (rClr) rClr.onclick = () => { v.repSegs = []; save(); renderStage(); renderComposerBar(); };
+  const foldBtn = $('[data-gtrim-fold]');
+  if (foldBtn) foldBtn.onclick = () => { _gtrimFold = !_gtrimFold; renderStage(); };
 }
 function seekGuide(t) {
   const vid = $('#stage video[data-guide]'); if (vid) { vid.currentTime = t; vid.play().catch(() => { }); }
@@ -1645,12 +1651,15 @@ function renderInspector() {
   if (tab === 'repair') {
     const rPad = clamp(Number(s.repairPad ?? 1.5) || 1.5, 0.3, 4.0);
     const rDen = clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0);
+    const hasRv = (s.assets.refvid || []).length > 0;
     h += `<div class="f"><div class="lb">前后缓冲（夹心锁帧）<span class="val num" id="repPadV">${rPad.toFixed(1)} 秒</span></div>
       <input type="range" min="0.3" max="4.0" step="0.1" value="${rPad}" id="repPad">
       <div class="hint">自动在所选坏段前后各加 ${rPad.toFixed(1)} 秒原片锁死（默认 1.5 秒），用于精准衔接前后动作、场景和光影。</div></div>
       <div class="f"><div class="lb">重绘强度（Denoise）<span class="val num" id="repDenV">${rDen.toFixed(2)}</span></div>
       <input type="range" min="0.2" max="1.0" step="0.05" value="${rDen}" id="repDen">
-      <div class="hint">1.00 为坏段完全重画（推荐，适合人物/背景崩坏）；调低（如 0.6–0.8）会更多保留原坏段构图。输出尺寸自动匹配待修补视频，完成后自动拼回原完整视频并保留原声。</div></div>`;
+      <div class="hint">1.00 为坏段完全重画（推荐，适合人物/背景崩坏）；调低（如 0.6–0.8）会更多保留原坏段构图。输出尺寸自动匹配待修补视频，完成后自动拼回原完整视频并保留原声。</div></div>
+      <div class="f"><div class="sec-h" style="margin:2px 0 4px"><span style="font-size:12.5px">中间坏段插入原片重绘</span><span class="grow"></span><button class="toggle ${s.repairUseOrigCanvas ? 'on' : ''}" id="repOrigCanvas"></button></div>
+      <div class="hint">${hasRv ? '开启后，夹心底片的前后缓冲仍锁死待修补视频，中间坏段底片替换为左侧「原片 / 动作参考视频」对应画面（适合修复左右翻转或严重崩坏，降低 Denoise 也不会残留错误画面）。' : '需先在左侧「原片 / 动作参考视频」放入未翻转的原片；未放原片时将自动回退使用待修补视频自身。'}</div></div>`;
   } else if (tab === 'stitch') {
     const sSeam = clamp(Number(s.stitchSeam ?? 1.5) || 1.5, 0.3, 4.0);
     const sPad = clamp(Number(s.stitchPad ?? 1.0) || 1.0, 0.3, 3.0);
@@ -1799,6 +1808,7 @@ function bindInspector() {
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
+    else if (b.id === 'repOrigCanvas') s.repairUseOrigCanvas = !s.repairUseOrigCanvas;
     else if (d.dhold !== undefined) s.dials[+d.dhold].hold = !s.dials[+d.dhold].hold;
     else if (d.ddel !== undefined) s.dials.splice(+d.ddel, 1);
     else if (d.refsz !== undefined) s.refSize = d.refsz;
@@ -2607,6 +2617,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
       denoise: clamp(Number(s.repairDenoise ?? 1.0) || 1.0, 0.2, 1.0),
       ref_video: rv ? rv.path : '',
       ref_offset: rv ? (+rv.refOffset || 0) : 0,
+      use_ref_canvas: !!s.repairUseOrigCanvas,
     };
     req.frames = rc.totalF;
     req.audio = 'none';
@@ -3497,6 +3508,8 @@ const _lv = {
   prepOutAsset: null,
   prepView: 'video',
   prepCmpMode: 'side',
+  cutMode: 'auto',       // 'auto' 智能切镜 | 'manual' 手动等分
+  cutFixedDur: 60,       // 手动模式每段默认时长（秒）
   cutThreshold: 0.30,
   cutMinDur: 1.0,
   cutDuration: 0,
@@ -4497,7 +4510,13 @@ async function openLongvidPage() {
       _lv.cutSegs = [];
       _lv.cutActiveIdx = -1;
       if (_lv.mode === 'prep') { renderLvPrepOpts(); renderLvPrepCompare(); }
-      else renderLvCutPane();
+      else {
+        if (_lv.cutMode === 'manual') {
+          const vv = _lv.videos.find(x => x.path === _lv.curPath);
+          if (vv && vv.meta && vv.meta.duration) buildManualCutSegs(vv.meta.duration, _lv.cutFixedDur);
+        }
+        renderLvCutPane();
+      }
     };
     $('#lvUp', root).onclick = () => $('#lvFile', root).click();
     $('#lvFile', root).onchange = async e => {
@@ -4512,7 +4531,14 @@ async function openLongvidPage() {
         _lv.prepOutAsset = null;
         _lv.prepView = 'video';
         _lv.cutSegs = [];
-        if (_lv.mode === 'prep') { renderLvPrepOpts(); renderLvPrepCompare(); } else renderLvCutPane();
+        if (_lv.mode === 'prep') { renderLvPrepOpts(); renderLvPrepCompare(); }
+        else {
+          if (_lv.cutMode === 'manual') {
+            const vv = _lv.videos.find(x => x.path === _lv.curPath);
+            if (vv && vv.meta && vv.meta.duration) buildManualCutSegs(vv.meta.duration, _lv.cutFixedDur);
+          }
+          renderLvCutPane();
+        }
         toast('已上传并选中：' + up.name, 'ok');
       } catch (err) { toast('上传失败：' + err.message, 'err'); }
     };
@@ -4863,44 +4889,81 @@ function renderLvPrepJob() {
   }
 }
 
-// ---------- 模式二：视频自动切镜（切为多段素材入库，不进任务中心）
+// ---------- 模式二：视频切镜 / 手动分段（切为多段素材入库，不进任务中心）
+function buildManualCutSegs(dur, stepSec) {
+  const d = Number(dur) || 0;
+  const step = clamp(Number(stepSec) || 60, 5, 600);
+  _lv.cutDuration = d;
+  _lv.cutSegs = [];
+  if (d < 0.25) { _lv.cutActiveIdx = -1; return; }
+  for (let t = 0; t < d - 0.25; t += step) {
+    const end = Math.min(d, t + step);
+    if (end - t >= 0.25) _lv.cutSegs.push({ idx: _lv.cutSegs.length + 1, start: t, end, dur: end - t, on: true });
+  }
+  _lv.cutActiveIdx = _lv.cutSegs.length ? 0 : -1;
+}
+
 function renderLvCutPane() {
   const pane = $('#lvPaneCuts'); if (!pane) return;
   const v = _lv.videos.find(x => x.path === _lv.curPath);
+  const vDur = v && v.meta && v.meta.duration ? +v.meta.duration : (_lv.cutDuration || 0);
+  const isMan = _lv.cutMode === 'manual';
+  if (isMan && !_lv.cutSegs.length && vDur > 0.25) buildManualCutSegs(vDur, _lv.cutFixedDur);
   const selCount = _lv.cutSegs.filter(s => s.on).length;
+  const segWord = isMan ? '分段' : '镜头';
   pane.innerHTML = `<div class="lv-grid">
     <div>
       <div class="lv-card">
-        <div class="lv-sec-t"><span>自动切镜参数</span><small>基于画面转场自动切分为多段素材</small></div>
-        <div class="prep-opts" style="margin-bottom:0">
-          <div class="prep-opt">
-            <label>切镜敏感度阈值 <span class="num" id="cutThVal">${_lv.cutThreshold.toFixed(2)}</span></label>
-            <input type="range" id="cutTh" min="0.15" max="0.65" step="0.05" value="${_lv.cutThreshold}">
-            <span class="hint" style="margin:0">越小越敏感（切得越细），默认 0.30</span>
-          </div>
-          <div class="prep-opt">
-            <label>过滤短镜头 <span class="num" id="cutMinVal">${_lv.cutMinDur.toFixed(1)}s</span></label>
-            <input type="range" id="cutMin" min="0.5" max="5.0" step="0.5" value="${_lv.cutMinDur}">
-            <span class="hint" style="margin:0">低于此时长的片段默认不勾选</span>
-          </div>
+        <div class="lv-sec-t"><span>切分方式</span><small>${isMan ? '按固定时长手动均匀分段' : '基于画面转场自动切分'}</small></div>
+        <div class="seg" style="margin-bottom:12px">
+          <button type="button" data-cmode="auto" class="${!isMan ? 'on' : ''}">智能切镜</button>
+          <button type="button" data-cmode="manual" class="${isMan ? 'on' : ''}">手动等分</button>
         </div>
-        <div class="lv-acts">
-          <button class="gbtn ask-ok" id="cutDetectBtn">${ic('scissors', 's')}自动识别镜头</button>
-          <button class="gbtn" id="cutExportBtn" ${selCount ? '' : 'disabled'}>${ic('download', 's')}导出选中片段到素材库（${selCount}）</button>
-          <button class="gbtn hidden" id="cutCanBtn">取消导出</button>
-        </div>
+        ${isMan ? `
+          <div class="prep-opts" style="margin-bottom:0">
+            <div class="prep-opt">
+              <label>每段时长（秒） <span class="num" id="cutFixedVal">${_lv.cutFixedDur}s${vDur > 0 ? ` · 约 ${Math.max(1, Math.ceil(vDur / _lv.cutFixedDur))} 段` : ''}</span></label>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="number" class="inp num" id="cutFixedIn" min="5" max="600" step="1" value="${_lv.cutFixedDur}" style="width:96px;flex:none">
+                <div class="seg" style="flex:1;margin:0">${[15, 30, 60, 120, 180].map(sec => `<button type="button" data-cfix="${sec}" class="${+_lv.cutFixedDur === sec ? 'on' : ''}">${sec >= 60 ? (sec / 60) + '分' : sec + '秒'}</button>`).join('')}</div>
+              </div>
+              <span class="hint" style="margin:4px 0 0">适合全程单镜头或长镜头视频（如 5 分钟视频按 60 秒切成 5 段），分段后再批量生成，避免单次分窗口耗时过长。</span>
+            </div>
+          </div>
+          <div class="lv-acts">
+            <button class="gbtn ask-ok" id="cutManGenBtn">${ic('scissors', 's')}生成分段列表</button>
+            <button class="gbtn" id="cutExportBtn" ${selCount ? '' : 'disabled'}>${ic('download', 's')}导出选中片段到素材库（${selCount}）</button>
+            <button class="gbtn hidden" id="cutCanBtn">取消导出</button>
+          </div>` : `
+          <div class="prep-opts" style="margin-bottom:0">
+            <div class="prep-opt">
+              <label>切镜敏感度阈值 <span class="num" id="cutThVal">${_lv.cutThreshold.toFixed(2)}</span></label>
+              <input type="range" id="cutTh" min="0.15" max="0.65" step="0.05" value="${_lv.cutThreshold}">
+              <span class="hint" style="margin:0">越小越敏感（切得越细），默认 0.30</span>
+            </div>
+            <div class="prep-opt">
+              <label>过滤短镜头 <span class="num" id="cutMinVal">${_lv.cutMinDur.toFixed(1)}s</span></label>
+              <input type="range" id="cutMin" min="0.5" max="5.0" step="0.5" value="${_lv.cutMinDur}">
+              <span class="hint" style="margin:0">低于此时长的片段默认不勾选</span>
+            </div>
+          </div>
+          <div class="lv-acts">
+            <button class="gbtn ask-ok" id="cutDetectBtn">${ic('scissors', 's')}自动识别镜头</button>
+            <button class="gbtn" id="cutExportBtn" ${selCount ? '' : 'disabled'}>${ic('download', 's')}导出选中片段到素材库（${selCount}）</button>
+            <button class="gbtn hidden" id="cutCanBtn">取消导出</button>
+          </div>`}
         <div id="cutProg"></div>
       </div>
       <div class="lv-card">
         <div class="lv-sec-t"><span>原视频试看</span><small>${v ? esc(v.name) : '未选择视频'}</small></div>
         ${_lv.curPath ? `<div class="cut-player-wrap">${playerHtml(fileUrl(_lv.curPath), 'id="cutVideo"')}</div>` : '<div class="tc-empty">请先在上方选择或上传一段视频</div>'}
-        <div class="hint" style="margin:8px 0 0">点击右侧任意镜头卡片可跳转到该镜头起始位置试看。</div>
+        <div class="hint" style="margin:8px 0 0">点击右侧任意${segWord}卡片可跳转到该片段起始位置试看。</div>
       </div>
     </div>
     <div>
       <div class="lv-card">
         <div class="lv-sec-t">
-          <span>识别到的镜头片段${_lv.cutSegs.length ? `（共 ${_lv.cutSegs.length} 段 · 已选 ${selCount} 段）` : ''}</span>
+          <span>${isMan ? '手动分段列表' : '识别到的镜头片段'}${_lv.cutSegs.length ? `（共 ${_lv.cutSegs.length} 段 · 已选 ${selCount} 段）` : ''}</span>
           <span style="display:flex;gap:6px">
             <button class="link" id="cutAllBtn" ${_lv.cutSegs.length ? '' : 'disabled'}>全选</button>
             <button class="link" id="cutInvBtn" ${_lv.cutSegs.length ? '' : 'disabled'}>反选</button>
@@ -4910,21 +4973,21 @@ function renderLvCutPane() {
           <div class="cut-bar-wrap">
             <div class="cut-bar" id="cutBar">${_lv.cutSegs.map((s, i) => {
               const w = _lv.cutDuration > 0 ? Math.max(2, s.dur / _lv.cutDuration * 100) : (100 / _lv.cutSegs.length);
-              return `<button class="cut-seg ${s.on ? 'on' : ''} ${_lv.cutActiveIdx === i ? 'cur' : ''}" data-ci="${i}" style="flex:${w}" title="镜头 ${s.idx}：${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s (${s.dur.toFixed(1)}s)">#${s.idx}</button>`;
+              return `<button class="cut-seg ${s.on ? 'on' : ''} ${_lv.cutActiveIdx === i ? 'cur' : ''}" data-ci="${i}" style="flex:${w}" title="${segWord} ${s.idx}：${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s (${s.dur.toFixed(1)}s)">#${s.idx}</button>`;
             }).join('')}</div>
           </div>
           <div class="cut-grid" id="cutGrid">${_lv.cutSegs.map((s, i) => `
             <div class="cut-card ${s.on ? 'on' : ''}" data-cc="${i}">
               <div class="cut-card-top">
                 <input type="checkbox" data-ck="${i}" ${s.on ? 'checked' : ''}>
-                <b>镜头 ${String(s.idx).padStart(2, '0')}</b>
+                <b>${segWord} ${String(s.idx).padStart(2, '0')}</b>
                 <span class="cut-dur">${s.dur.toFixed(1)}s</span>
               </div>
               <div class="cut-card-meta"><span>${mmss(s.start)} → ${mmss(s.end)}</span><span>${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s</span></div>
               <div class="cut-card-acts">
                 <button class="link" data-play="${i}">${ic('play', 's')}试看</button>
               </div>
-            </div>`).join('')}</div>` : '<div class="tc-empty">点击左侧「自动识别镜头」，自动检测转场切点并拆分为多段素材。</div>'}
+            </div>`).join('')}</div>` : `<div class="tc-empty">${isMan ? '设置每段时长后点击「生成分段列表」，按固定时长均匀拆分视频。' : '点击左侧「自动识别镜头」，自动检测转场切点并拆分为多段素材。'}</div>`}
       </div>
       <div class="lv-card" id="cutOutCard" style="display:none">
         <div class="lv-sec-t">
@@ -4938,35 +5001,68 @@ function renderLvCutPane() {
   </div>`;
   bindPlayers(pane);
 
-  const paint = n => { if (!n) return; const mn = +n.min || 0, mx = +n.max || 1, val = +n.value || 0; n.style.setProperty('--p', (mx > mn ? clamp((val - mn) / (mx - mn) * 100, 0, 100) : 0) + '%'); };
-  const thIn = $('#cutTh', pane), minIn = $('#cutMin', pane);
-  paint(thIn); paint(minIn);
-  thIn.oninput = () => { _lv.cutThreshold = +thIn.value; paint(thIn); $('#cutThVal', pane).textContent = _lv.cutThreshold.toFixed(2); };
-  minIn.oninput = () => {
-    _lv.cutMinDur = +minIn.value; paint(minIn); $('#cutMinVal', pane).textContent = _lv.cutMinDur.toFixed(1) + 's';
-    if (_lv.cutSegs.length) { _lv.cutSegs.forEach(s => { s.on = s.dur >= _lv.cutMinDur; }); renderLvCutPane(); }
-  };
-  $('#cutDetectBtn', pane).onclick = async () => {
-    if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
-    const btn = $('#cutDetectBtn', pane);
-    btn.disabled = true; btn.innerHTML = '<i class="prep-spin"></i>正在识别切点…';
-    try {
-      const r = await api('/api/cuts', { path: _lv.curPath, threshold: _lv.cutThreshold });
-      if (!r.ok) return toast(r.error || '切镜识别失败', 'err');
-      const dur = +r.duration || 0;
-      const pts = [0, ...(r.cuts || []).filter(t => t > 0.25 && t < dur - 0.25), dur];
-      _lv.cutDuration = dur;
-      _lv.cutSegs = [];
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i], b = pts[i + 1], d = b - a;
-        if (d >= 0.25) _lv.cutSegs.push({ idx: _lv.cutSegs.length + 1, start: a, end: b, dur: d, on: d >= _lv.cutMinDur });
-      }
-      _lv.cutActiveIdx = _lv.cutSegs.length ? 0 : -1;
-      toast(`识别到 ${_lv.cutSegs.length} 个镜头片段`, 'ok');
+  pane.querySelectorAll('[data-cmode]').forEach(b => b.onclick = () => {
+    if (_lv.cutMode === b.dataset.cmode) return;
+    _lv.cutMode = b.dataset.cmode;
+    _lv.cutSegs = [];
+    _lv.cutActiveIdx = -1;
+    if (_lv.cutMode === 'manual' && vDur > 0.25) buildManualCutSegs(vDur, _lv.cutFixedDur);
+    renderLvCutPane();
+  });
+
+  if (isMan) {
+    const fixIn = $('#cutFixedIn', pane);
+    const applyManual = val => {
+      _lv.cutFixedDur = clamp(Math.round(+val || 60), 5, 600);
+      if (vDur > 0.25) buildManualCutSegs(vDur, _lv.cutFixedDur);
       renderLvCutPane();
-    } catch (e) { toast('识别失败：' + e.message, 'err'); }
-    finally { btn.disabled = false; btn.innerHTML = `${ic('scissors', 's')}自动识别镜头`; }
-  };
+    };
+    if (fixIn) fixIn.onchange = () => applyManual(fixIn.value);
+    pane.querySelectorAll('[data-cfix]').forEach(b => b.onclick = () => applyManual(b.dataset.cfix));
+    const genBtn = $('#cutManGenBtn', pane);
+    if (genBtn) genBtn.onclick = async () => {
+      if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
+      let dur = vDur;
+      if (!(dur > 0.25)) {
+        const r = await api('/api/cuts', { path: _lv.curPath, threshold: 0.9 }).catch(() => null);
+        dur = r && r.duration ? +r.duration : 0;
+      }
+      if (!(dur > 0.25)) return toast('读不到视频时长', 'err');
+      buildManualCutSegs(dur, fixIn ? fixIn.value : _lv.cutFixedDur);
+      toast(`已按 ${_lv.cutFixedDur} 秒切分为 ${_lv.cutSegs.length} 段`, 'ok');
+      renderLvCutPane();
+    };
+  } else {
+    const paint = n => { if (!n) return; const mn = +n.min || 0, mx = +n.max || 1, val = +n.value || 0; n.style.setProperty('--p', (mx > mn ? clamp((val - mn) / (mx - mn) * 100, 0, 100) : 0) + '%'); };
+    const thIn = $('#cutTh', pane), minIn = $('#cutMin', pane);
+    paint(thIn); paint(minIn);
+    thIn.oninput = () => { _lv.cutThreshold = +thIn.value; paint(thIn); $('#cutThVal', pane).textContent = _lv.cutThreshold.toFixed(2); };
+    minIn.oninput = () => {
+      _lv.cutMinDur = +minIn.value; paint(minIn); $('#cutMinVal', pane).textContent = _lv.cutMinDur.toFixed(1) + 's';
+      if (_lv.cutSegs.length) { _lv.cutSegs.forEach(s => { s.on = s.dur >= _lv.cutMinDur; }); renderLvCutPane(); }
+    };
+    $('#cutDetectBtn', pane).onclick = async () => {
+      if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
+      const btn = $('#cutDetectBtn', pane);
+      btn.disabled = true; btn.innerHTML = '<i class="prep-spin"></i>正在识别切点…';
+      try {
+        const r = await api('/api/cuts', { path: _lv.curPath, threshold: _lv.cutThreshold });
+        if (!r.ok) return toast(r.error || '切镜识别失败', 'err');
+        const dur = +r.duration || 0;
+        const pts = [0, ...(r.cuts || []).filter(t => t > 0.25 && t < dur - 0.25), dur];
+        _lv.cutDuration = dur;
+        _lv.cutSegs = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1], d = b - a;
+          if (d >= 0.25) _lv.cutSegs.push({ idx: _lv.cutSegs.length + 1, start: a, end: b, dur: d, on: d >= _lv.cutMinDur });
+        }
+        _lv.cutActiveIdx = _lv.cutSegs.length ? 0 : -1;
+        toast(`识别到 ${_lv.cutSegs.length} 个镜头片段`, 'ok');
+        renderLvCutPane();
+      } catch (e) { toast('识别失败：' + e.message, 'err'); }
+      finally { btn.disabled = false; btn.innerHTML = `${ic('scissors', 's')}自动识别镜头`; }
+    };
+  }
   $('#cutAllBtn', pane).onclick = () => { const allOn = _lv.cutSegs.every(s => s.on); _lv.cutSegs.forEach(s => { s.on = !allOn; }); renderLvCutPane(); };
   $('#cutInvBtn', pane).onclick = () => { _lv.cutSegs.forEach(s => { s.on = !s.on; }); renderLvCutPane(); };
   const seekSeg = i => {
@@ -4982,8 +5078,8 @@ function renderLvCutPane() {
   pane.querySelectorAll('[data-ck]').forEach(c => c.onchange = () => { _lv.cutSegs[+c.dataset.ck].on = c.checked; renderLvCutPane(); });
   $('#cutExportBtn', pane).onclick = async () => {
     const picked = _lv.cutSegs.filter(s => s.on);
-    if (!picked.length) return toast('请至少勾选 1 个镜头片段', 'err');
-    const r = await api('/api/cuts/split', { path: _lv.curPath, segments: picked.map(s => ({ idx: s.idx, start: s.start, end: s.end })) }).catch(e => ({ ok: false, error: e.message }));
+    if (!picked.length) return toast(`请至少勾选 1 个${segWord}片段`, 'err');
+    const r = await api('/api/cuts/split', { path: _lv.curPath, prefix: segWord, segments: picked.map(s => ({ idx: s.idx, start: s.start, end: s.end })) }).catch(e => ({ ok: false, error: e.message }));
     if (!r.ok) return toast(r.error || '启动切分失败', 'err');
     toast(`开始导出 ${picked.length} 段素材…`, 'info');
     pollLvBg();

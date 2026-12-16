@@ -73,6 +73,7 @@ DEFAULT_SETTINGS = {
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
     "window_blend": "auto",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)
+    "window_overlap": 39,    # 长视频分窗重叠帧数（17n+5）：5 / 22 / 39
 }
 
 
@@ -3593,7 +3594,8 @@ def run_job(job):
                 seg_req["audio"] = "none"
                 seg_req["seed"] = -1 if base_seed == -1 else base_seed + seg_i
                 if seg["total_f"] > 241 and not seg_req.get("window_frames"):
-                    seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
+                    gwo = int(SETTINGS.get("window_overlap") or 39)
+                    seg_req["window_frames"], seg_req["window_overlap"] = 141, (gwo if gwo in (5, 22, 39) else 39)
                     seg_req["cfg"] = 1
                     seg_req.pop("prompt_neg", None)
                 if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
@@ -3694,7 +3696,8 @@ def run_job(job):
             seg_req["size"] = f"{w}x{h}"
             seg_req["audio"] = "none"
             if seg["total_f"] > 241 and not seg_req.get("window_frames"):
-                seg_req["window_frames"], seg_req["window_overlap"] = 141, 39
+                gwo = int(SETTINGS.get("window_overlap") or 39)
+                seg_req["window_frames"], seg_req["window_overlap"] = 141, (gwo if gwo in (5, 22, 39) else 39)
                 seg_req["cfg"] = 1
                 seg_req.pop("prompt_neg", None)
             if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
@@ -5171,6 +5174,14 @@ class Handler(BaseHTTPRequestHandler):
             if g and not g.isdigit():
                 return self.send_json({"ok": False, "error": "显卡编号不对"})
             SETTINGS["gpu"] = g
+        if "window_overlap" in body and body["window_overlap"] is not None:
+            try:
+                wo = int(body["window_overlap"])
+            except (TypeError, ValueError):
+                return self.send_json({"ok": False, "error": "重叠帧数格式不对"}, 400)
+            if wo not in (5, 22, 39):
+                return self.send_json({"ok": False, "error": "重叠帧数只支持 5 / 22 / 39（满足 17n+5）"}, 400)
+            SETTINGS["window_overlap"] = wo
         for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]

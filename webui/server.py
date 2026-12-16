@@ -72,14 +72,14 @@ DEFAULT_SETTINGS = {
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
-    "window_blend": "auto",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint)
+    "window_blend": "warmup",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint，默认)
     "window_warmup_steps": 3,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
     "window_overlap": 39,    # 长视频分窗重叠帧数（17n+5）：5 / 22 / 39
 }
 
 
 def resolve_window_blend_opt():
-    gwb = str(SETTINGS.get("window_blend") or "auto").strip()
+    gwb = str(SETTINGS.get("window_blend") or "warmup").strip()
     if gwb in ("pin", "average"):
         return gwb
     if gwb == "warmup":

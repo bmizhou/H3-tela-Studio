@@ -1771,7 +1771,7 @@ function renderInspector() {
     ${rlWinLock ? `<div class="hint" style="margin:-6px 0 12px">已开启「长片接力」，当前按接力段逐段生成，已自动停用长视频分窗口（保留各自 CFG 与反向提示词，避免和接力重叠遮罩叠加）。清除接力后恢复。</div>`
       : `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${globalWinOv()} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f ? 'on' : ''}" title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒${big ? '（超过估算显存档位，可能更吃显存）' : ''}">${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
       <div class="hint">窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧。</div></div>
-      <div class="hint" style="margin:0 0 8px">${(() => { const gwb = (SETTINGS && SETTINGS.window_blend) || 'auto', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const lbl = gwb === 'warmup' ? `warmup（前 ${wws} 步 seq + 后续 joint）` : ({ auto: 'auto', pin: 'seq（逐窗）', average: 'joint（融合）' }[gwb] || 'auto'); return `当前分窗策略：<b>${lbl}</b> · 重叠 <b>${globalWinOv()} 帧</b>（在右上角「设置 → 常规」修改）${MULTISTEP.includes(s.sampler || pr.sampler) && (gwb === 'average' || gwb === 'warmup') ? '；当前采样器需历史状态，生成时会自动改用 seq' : ''}。`; })()}</div>
+      <div class="hint" style="margin:0 0 8px">${(() => { const gwb = (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const lbl = gwb === 'warmup' ? `warmup（前 ${wws} 步 seq + 后续 joint）` : ({ auto: 'auto', pin: 'seq（逐窗）', average: 'joint（融合）' }[gwb] || 'auto'); return `当前分窗策略：<b>${lbl}</b> · 重叠 <b>${globalWinOv()} 帧</b>（在右上角「设置 → 常规」修改）${MULTISTEP.includes(s.sampler || pr.sampler) && (gwb === 'average' || gwb === 'warmup') ? '；当前采样器需历史状态，生成时会自动改用 seq' : ''}。`; })()}</div>
       <div class="wtpl"><b>${ic('spark', 's')}让 AI 帮你改提示词</b><span>分窗口要用 || 把提示词按窗口分段。复制改写模板（已经带上这条视频的窗口时间），贴到 ChatGPT、Claude、DeepSeek 这类 AI 聊天窗口，把改好的结果贴回提示词框。</span>
         <button class="gbtn ws-cp big" data-copytpl="cur">${ic('doc', 's')}复制分窗改写模板</button>
         <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div>`}</div>`;
@@ -2698,7 +2698,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
-  if (req.window_frames && isNew()) { const uwb = (o && o.winBlend) || (SETTINGS && SETTINGS.window_blend) || 'auto', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const wb = MULTISTEP.includes(sampler) ? 'pin' : (uwb === 'pin' || uwb === 'average' ? uwb : (uwb === 'warmup' ? `warmup:${wws}:5` : '')); if (wb) req.window_blend = wb; }
+  if (req.window_frames && isNew()) { const uwb = (o && o.winBlend) || (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const wb = MULTISTEP.includes(sampler) ? 'pin' : (uwb === 'pin' || uwb === 'average' ? uwb : (uwb === 'warmup' ? `warmup:${wws}:5` : '')); if (wb) req.window_blend = wb; }
   if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
   else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
@@ -3411,9 +3411,9 @@ async function openSettings() {
     <div class="set-col"><b>tela 程序</b><span>留空 = 用自带的 bin\\tela.exe</span><input class="inp" id="s_exe" value="${esc(s.tela_exe)}" placeholder="${esc(r.own_tela || '')}"></div>
     <div class="set-row"><div class="t"><b>成片码率</b><span>H.264 的 CRF，数字越小画质越好、文件越大。0 是无损，文件很大，有些播放器和剪辑软件打不开</span></div>
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
-    <div class="set-row"><div class="t"><b>长视频分窗跑法</b><span>auto：有引导用 joint、无引导用 seq。seq：逐窗跑完再接力。joint：每步全段加权融合。warmup：前 x 步用 5 帧短前缀 seq 定动作/服装，剩余步数切回 joint 抹平接缝并防后段劣化。从下一条任务起生效</span></div>
-      <div class="ctl"><div class="seg" id="s_wblend">${[['auto', 'auto'], ['pin', 'seq'], ['average', 'joint'], ['warmup', 'warmup']].map(([v, n]) => `<button data-v="${v}" class="${(s.window_blend || 'auto') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
-    <div class="set-row" id="s_wws_row" ${(s.window_blend || 'auto') === 'warmup' ? '' : 'hidden'}><div class="t"><b>warmup 前置 seq 步数</b><span>混合分窗模式下，前 x 步走 seq（5 帧短前缀），剩余步数解除锁定走 joint 融合；默认 3 步</span></div>
+    <div class="set-row"><div class="t"><b>长视频分窗跑法</b><span>auto：有引导用 joint、无引导用 seq。seq：逐窗跑完再接力。joint：每步全段加权融合。warmup（默认）：前 x 步用 5 帧短前缀 seq 定动作/服装，剩余步数切回 joint 抹平接缝并防后段劣化。从下一条任务起生效</span></div>
+      <div class="ctl"><div class="seg" id="s_wblend">${[['auto', 'auto'], ['pin', 'seq'], ['average', 'joint'], ['warmup', 'warmup']].map(([v, n]) => `<button data-v="${v}" class="${(s.window_blend || 'warmup') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
+    <div class="set-row" id="s_wws_row" style="${(s.window_blend || 'warmup') === 'warmup' ? '' : 'display:none'}"><div class="t"><b>warmup 前置 seq 步数</b><span>混合分窗模式下，前 x 步走 seq（5 帧短前缀），剩余步数解除锁定走 joint 融合；默认 3 步</span></div>
       <div class="ctl"><input class="inp num" type="number" id="s_wws" min="1" max="50" step="1" style="width:78px;text-align:center" value="${Math.max(1, Math.min(50, Math.round(+(s.window_warmup_steps) || 3)))}"></div></div>
     <div class="set-row"><div class="t"><b>长视频重叠帧</b><span>相邻窗口的重叠帧数（须满足 17n+5）：5 帧（≈0.2s）、22 帧（≈0.9s）、39 帧（≈1.6s，默认）。重叠越大衔接越稳、窗口数略增，从下一条任务起生效</span></div>
       <div class="ctl"><div class="seg" id="s_wov">${[[5, '5 帧'], [22, '22 帧'], [39, '39 帧']].map(([v, n]) => `<button data-v="${v}" class="${(WIN_OVS.includes(+s.window_overlap) ? +s.window_overlap : 39) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
@@ -3518,7 +3518,7 @@ async function openSettings() {
   }, true));
   $('#s_vram').onchange = () => saveNow();
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
-  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wws_row') && $('#s_wblend')) $('#s_wws_row').hidden = segPick('s_wblend') !== 'warmup'; saveNow(); });
+  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wws_row') && $('#s_wblend')) $('#s_wws_row').style.display = segPick('s_wblend') === 'warmup' ? '' : 'none'; saveNow(); });
   if ($('#s_wws')) { $('#s_wws').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wws').addEventListener('change', () => { const el = $('#s_wws'); el.value = Math.max(1, Math.min(50, Math.round(+el.value || 3))); saveNow(); }); }
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   $('#s_sound').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };

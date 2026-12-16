@@ -72,9 +72,23 @@ DEFAULT_SETTINGS = {
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
-    "window_blend": "auto",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)
+    "window_blend": "auto",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint)
+    "window_warmup_steps": 3,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
     "window_overlap": 39,    # 长视频分窗重叠帧数（17n+5）：5 / 22 / 39
 }
+
+
+def resolve_window_blend_opt():
+    gwb = str(SETTINGS.get("window_blend") or "auto").strip()
+    if gwb in ("pin", "average"):
+        return gwb
+    if gwb == "warmup":
+        try:
+            ws = max(1, min(50, int(SETTINGS.get("window_warmup_steps") or 3)))
+        except (TypeError, ValueError):
+            ws = 3
+        return f"warmup:{ws}:5"
+    return ""
 
 
 def load_json(path, default):
@@ -3495,8 +3509,8 @@ def run_job(job):
         req["cfg"] = 1
         req.pop("prompt_neg", None)
         if not req.get("window_blend"):
-            gwb = str(SETTINGS.get("window_blend") or "auto").strip()
-            if gwb in ("pin", "average"):
+            gwb = resolve_window_blend_opt()
+            if gwb:
                 req["window_blend"] = gwb
     caps = tela_caps()
     resume_id = None
@@ -3599,8 +3613,8 @@ def run_job(job):
                     seg_req["cfg"] = 1
                     seg_req.pop("prompt_neg", None)
                 if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
-                    gwb = str(SETTINGS.get("window_blend") or "auto").strip()
-                    if gwb in ("pin", "average"):
+                    gwb = resolve_window_blend_opt()
+                    if gwb:
                         seg_req["window_blend"] = gwb
                 seg_refs = list(base_refs)
                 guide_src = ref_vid if use_ext_ref else cur_video
@@ -3701,8 +3715,8 @@ def run_job(job):
                 seg_req["cfg"] = 1
                 seg_req.pop("prompt_neg", None)
             if seg_req.get("window_frames") and seg["total_f"] > int(seg_req["window_frames"]) and not seg_req.get("window_blend"):
-                gwb = str(SETTINGS.get("window_blend") or "auto").strip()
-                if gwb in ("pin", "average"):
+                gwb = resolve_window_blend_opt()
+                if gwb:
                     seg_req["window_blend"] = gwb
             base_refs = [r for r in (seg_req.get("refs") or []) if kind_of(ref_base(r)) != "video"]
             if base_refs:
@@ -5182,6 +5196,14 @@ class Handler(BaseHTTPRequestHandler):
             if wo not in (5, 22, 39):
                 return self.send_json({"ok": False, "error": "重叠帧数只支持 5 / 22 / 39（满足 17n+5）"}, 400)
             SETTINGS["window_overlap"] = wo
+        if "window_warmup_steps" in body and body["window_warmup_steps"] is not None:
+            try:
+                ws = int(body["window_warmup_steps"])
+            except (TypeError, ValueError):
+                return self.send_json({"ok": False, "error": "warmup 前置 seq 步数格式不对"}, 400)
+            if ws < 1 or ws > 50:
+                return self.send_json({"ok": False, "error": "warmup 前置 seq 步数须在 1 到 50 之间"}, 400)
+            SETTINGS["window_warmup_steps"] = ws
         for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]

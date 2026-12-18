@@ -73,7 +73,8 @@ DEFAULT_SETTINGS = {
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
     "window_blend": "warmup",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint，默认)
-    "window_warmup_steps": 3,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
+    "window_warmup_steps": 2,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
+    "window_carry_damp": 0.15,  # carry 高频抑制（0 关闭，0~0.5，推荐 0.15）：对跨窗接力参考帧做轻度空间平滑，抑制长视频多窗接力的高频噪点累积与过锐化劣化
     "window_overlap": 39,    # 长视频分窗重叠帧数（17n+5）：5 / 22 / 39
 }
 
@@ -84,11 +85,20 @@ def resolve_window_blend_opt():
         return gwb
     if gwb == "warmup":
         try:
-            ws = max(1, min(50, int(SETTINGS.get("window_warmup_steps") or 3)))
+            ws = max(1, min(50, int(SETTINGS.get("window_warmup_steps") or 2)))
         except (TypeError, ValueError):
-            ws = 3
+            ws = 2
         return f"warmup:{ws}:5"
     return ""
+
+
+def resolve_window_carry_damp_opt():
+    raw = SETTINGS.get("window_carry_damp", 0.15)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        v = 0.15
+    return max(0.0, min(0.5, round(v, 3)))
 
 
 def load_json(path, default):
@@ -3512,16 +3522,26 @@ def run_job(job):
             gwb = resolve_window_blend_opt()
             if gwb:
                 req["window_blend"] = gwb
+        opts_cd = [o for o in (req.get("options") or [])]
+        if not any(str(o).startswith("window-carry-damp=") for o in opts_cd):
+            wb_eff = str(req.get("window_blend") or "")
+            if wb_eff == "pin" or wb_eff.startswith("warmup"):
+                cd = resolve_window_carry_damp_opt()
+                if cd > 0:
+                    opts_cd.append(f"window-carry-damp={cd:.2f}")
+                    req["options"] = opts_cd
     caps = tela_caps()
     resume_id = None
+    try:
+        seed_val = int(req.get("seed")) if req.get("seed") not in (None, "") else -1
+    except (TypeError, ValueError):
+        seed_val = -1
+    if seed_val < 0:
+        seed_val = random.randint(1, 2 ** 31 - 1)
+    req["seed"] = seed_val
+    if isinstance(job.get("request"), dict):
+        job["request"]["seed"] = seed_val
     if windowed and caps.get("window_checkpoint"):
-        try:
-            seed_val = int(req.get("seed")) if req.get("seed") not in (None, "") else -1
-        except (TypeError, ValueError):
-            seed_val = -1
-        if seed_val < 0:
-            seed_val = random.randint(1, 2 ** 31 - 1)
-        req["seed"] = seed_val
         resume_id = str(job.get("resume_id") or job["id"])
         job["resume_id"] = resume_id
         opts_now = [o for o in (req.get("options") or [])]
@@ -5204,6 +5224,14 @@ class Handler(BaseHTTPRequestHandler):
             if ws < 1 or ws > 50:
                 return self.send_json({"ok": False, "error": "warmup 前置 seq 步数须在 1 到 50 之间"}, 400)
             SETTINGS["window_warmup_steps"] = ws
+        if "window_carry_damp" in body and body["window_carry_damp"] is not None:
+            try:
+                cd = float(body["window_carry_damp"])
+            except (TypeError, ValueError):
+                return self.send_json({"ok": False, "error": "carry 高频抑制格式不对"}, 400)
+            if cd < 0 or cd > 0.5:
+                return self.send_json({"ok": False, "error": "carry 高频抑制须在 0 到 0.5 之间"}, 400)
+            SETTINGS["window_carry_damp"] = round(cd, 3)
         for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]

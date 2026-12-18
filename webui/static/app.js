@@ -94,7 +94,9 @@ function winList(frames, wf, wo) {
 function winWarnText() { return `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），建议打开「长视频分窗口」`; }
 function tipWin() { const T = TABS[tab]; if (T.window && !S().winOn && refFrames() > singleMaxF()) toast(winWarnText(), 'info', 4500); }
 // 分窗口的预设：窗口帧数（都要是 17k+5），重叠帧数（17n+5：5 / 22 / 39）在设置中心统一配置
-const WIN_OV = 39, WIN_OVS = [5, 22, 39], WIN_PRESETS = [[141, '标准'], [243, '中'], [362, '大'], [481, '特大']];
+const WIN_OV = 39, WIN_OVS = [5, 22, 39], WIN_PRESETS = [141, 158, 175, 192, 209, 226, 243, 294, 362, 481], WIN_TICKS = ['6s', '6.6s', '7.3s', '8s', '8.7s', '9.4s', '10s', '12s', '15s', '20s'];
+const winPresetIdx = f => WIN_PRESETS.reduce((b, v, i) => Math.abs(v - (+f || 141)) < Math.abs(WIN_PRESETS[b] - (+f || 141)) ? i : b, 0);
+const winValText = f => `${f} 帧（${(f / FPS).toFixed(1)} 秒）· 重叠 ${globalWinOv()} 帧`;
 const globalWinOv = () => WIN_OVS.includes(+(SETTINGS && SETTINGS.window_overlap)) ? +SETTINGS.window_overlap : WIN_OV;
 // 生成前检查：分窗口而且没有参考视频带节奏的，提示词要用 || 分成和窗口一样多的段；没分好就弹窗，点了确定才继续
 // —— 按 [Shot n] 把提示词拆成每个窗口一段（用 || 连起来）
@@ -1574,6 +1576,29 @@ async function loadMeta(file) {
   if (!r.ok) return toast(r.error || '读取失败', 'err', 5000);
   applyMeta(r.meta, r.missing || []);
 }
+function seedOfRec(r) {
+  if (!r) return null;
+  const v = (r.result && r.result.seed != null) ? r.result.seed
+    : (r.request_sent && r.request_sent.seed != null) ? r.request_sent.seed
+    : (r.request && r.request.seed != null) ? r.request.seed : null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+}
+function lastUsedSeed() {
+  const cs = seedOfRec(STATUS && STATUS.current);
+  if (cs != null) return cs;
+  for (const h of (HIST || [])) {
+    if (h && h.tab === tab) {
+      const hs = seedOfRec(h);
+      if (hs != null) return hs;
+    }
+  }
+  for (const h of (HIST || [])) {
+    const hs = seedOfRec(h);
+    if (hs != null) return hs;
+  }
+  return null;
+}
 function applyMeta(m, missing) {
   if (!m || !TABS[m.tab] || !m.form) return toast('这个文件里的参数不完整', 'err');
   const f = deep(m.form), gone = new Set(missing);
@@ -1746,11 +1771,13 @@ function renderInspector() {
     <div class="hint">和 ComfyUI 的 ref_image_size 一样。匹配成片：参考图缩到和成片一样大的面积（默认）；最大：保留参考图原来的清晰度，短边最多 2048，细节多一些、慢一些也更吃显存。小图都不会放大。点人物图左下角的「仅提示」可以让某张图只给文本编码器看、不当画面参考。</div></div>`;
   h += `</div>`;
   // —— 生成
+  const ls = lastUsedSeed();
   h += `<div class="sec" data-s="gen">
     <div class="f"><div class="lb">种子<span class="val">${s.seedLock ? '固定' : '每次随机'}</span></div><div class="row">
       <input class="inp num" type="number" id="seed" value="${s.seedLock ? s.seed : ''}" placeholder="随机" ${s.seedLock ? '' : 'disabled'}>
       <button class="sq" id="dice" title="换一个种子">${ic('dice')}</button>
-      <button class="sq ${s.seedLock ? 'on' : ''}" id="lock" title="${s.seedLock ? '已固定，点一下改成每次随机' : '每次随机，点一下固定'}">${ic(s.seedLock ? 'lock' : 'unlock')}</button></div></div>`;
+      <button class="sq ${s.seedLock ? 'on' : ''}" id="lock" title="${s.seedLock ? '已固定，点一下改成每次随机' : '每次随机，点一下固定'}">${ic(s.seedLock ? 'lock' : 'unlock')}</button>
+      <button class="sq" id="lastSeed" title="${ls != null ? `复用上一轮种子（${ls}）并固定` : '复用上一轮种子（暂无可用记录）'}" ${ls == null ? 'disabled' : ''}>${ic('clock')}</button></div></div>`;
   if (T.audio) h += `<div class="f"><div class="lb">声音</div><div class="seg">${T.audio.map(([v, n]) => `<button data-audio="${v}" class="${s.audio === v ? 'on' : ''}">${n}</button>`).join('')}</div>
     ${tab === 'ref' && s.audio === 'forced' && isNew() && (s.assets.vids || []).length && !s.assets.audio.length ? `<div class="hint">放了多段参考视频：原片声音不知道该照搬哪一段，生成时会自动按“生成”来。要指定声音就放一段音频参考。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && s.assets.audio.length > 1 && STATUS.tela && STATUS.tela.multi_audio ? `<div class="hint">放了多段音频参考：它们是给不同的人配音色用的，不能照搬原片声音，生成时会自动按“生成”来。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && !guideOf() && !s.assets.audio.length ? `<div class="hint">现在没有参考视频，没有原片声音可用，生成时会自动按“生成”来。</div>` : ''}</div>`;
   if (tab === 'ref' && cap('audio_win') && s.audio === 'forced') { const W = s.audioWin; h += `<div class="f"><div class="sec-h" style="margin:0">原片声音只锁一段<span class="grow"></span><button class="toggle ${W.on ? 'on' : ''}" id="awT"></button></div>
@@ -1769,12 +1796,12 @@ function renderInspector() {
   const rlWinLock = !T.image && tab !== 'repair' && !(tab === 'ref' && MDM) && parseRelayPrompt(s.prompt || '').segs.length > 0;
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn && !rlWinLock ? 'on' : ''}" id="winT" ${rlWinLock ? 'disabled' : ''}></button></div>
     ${rlWinLock ? `<div class="hint" style="margin:-6px 0 12px">已开启「长片接力」，当前按接力段逐段生成，已自动停用长视频分窗口（保留各自 CFG 与反向提示词，避免和接力重叠遮罩叠加）。清除接力后恢复。</div>`
-      : `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${globalWinOv()} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f ? 'on' : ''}" title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒${big ? '（超过估算显存档位，可能更吃显存）' : ''}">${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
-      <div class="hint">窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧。</div></div>
-      <div class="hint" style="margin:0 0 8px">${(() => { const gwb = (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const lbl = gwb === 'warmup' ? `warmup（前 ${wws} 步 seq + 后续 joint）` : ({ auto: 'auto', pin: 'seq（逐窗）', average: 'joint（融合）' }[gwb] || 'auto'); return `当前分窗策略：<b>${lbl}</b> · 重叠 <b>${globalWinOv()} 帧</b>（在右上角「设置 → 常规」修改）${MULTISTEP.includes(s.sampler || pr.sampler) && (gwb === 'average' || gwb === 'warmup') ? '；当前采样器需历史状态，生成时会自动改用 seq' : ''}。`; })()}</div>
+      : (() => { const wIdx = winPresetIdx(s.winFrames), wF = WIN_PRESETS[wIdx], wBig = wF > singleMaxF(); return `<div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num" id="winVal">${winValText(wF)}</span></div><input type="range" min="0" max="${WIN_PRESETS.length - 1}" step="1" value="${wIdx}" id="winR"><div class="ticks num at" style="font-size:10px">${WIN_TICKS.map((lbl, i) => `<span style="left:${i / (WIN_PRESETS.length - 1) * 100}%">${lbl}</span>`).join('')}</div>
+      <div class="hint ${wBig ? 'warn' : ''}" id="winHint">${wBig ? `当前 ${wF} 帧（约 ${(wF / FPS).toFixed(1)} 秒）超过估算显存档位，可能更吃显存或耗时增加。` : '窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧（约 6 秒）。'}</div></div>
+      <div class="hint" style="margin:0 0 8px">${(() => { const gwb = (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 2))), wcd = SETTINGS && SETTINGS.window_carry_damp != null ? +SETTINGS.window_carry_damp : 0.15, cdTxt = (gwb === 'warmup' || gwb === 'pin') && wcd > 0 ? ` · 高频抑制 ${wcd.toFixed(2)}` : ''; const lbl = gwb === 'warmup' ? `warmup（前 ${wws} 步 seq + 后续 joint${cdTxt}）` : ({ auto: 'auto', pin: `seq（逐窗${cdTxt}）`, average: 'joint（融合）' }[gwb] || 'auto'); return `当前分窗策略：<b>${lbl}</b> · 重叠 <b>${globalWinOv()} 帧</b>（在右上角「设置 → 常规」修改）${MULTISTEP.includes(s.sampler || pr.sampler) && (gwb === 'average' || gwb === 'warmup') ? '；当前采样器需历史状态，生成时会自动改用 seq' : ''}。`; })()}</div>
       <div class="wtpl"><b>${ic('spark', 's')}让 AI 帮你改提示词</b><span>分窗口要用 || 把提示词按窗口分段。复制改写模板（已经带上这条视频的窗口时间），贴到 ChatGPT、Claude、DeepSeek 这类 AI 聊天窗口，把改好的结果贴回提示词框。</span>
         <button class="gbtn ws-cp big" data-copytpl="cur">${ic('doc', 's')}复制分窗改写模板</button>
-        <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div>`}</div>`;
+        <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div>`; })()}</div>`;
   // —— 高级
   h += `<div class="adv sec" data-s="adv"><div class="hint" style="margin:0 0 10px">这里的都留空就跟随采样预设。</div>
     <div class="f"><div class="lb">采样器</div>${isNew()
@@ -1840,9 +1867,14 @@ function bindInspector() {
     else if (d.audio) s.audio = d.audio;
     else if (d.fblur !== undefined) s.faceBlur = d.fblur;
     else if (d.sampler !== undefined) s.sampler = d.sampler;
-    else if (d.wpre !== undefined) { s.winFrames = +d.wpre; s.winOverlap = globalWinOv(); }
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
+    else if (b.id === 'lastSeed') {
+      const ls = lastUsedSeed();
+      if (ls == null) { toast('还没有可复用的上一轮种子', 'info'); return; }
+      s.seed = ls; s.seedLock = true;
+      toast(`已复用上一轮种子：${ls}`, 'ok', 2200);
+    }
     else if (b.id === 'winT') s.winOn = !s.winOn;
     else if (b.id === 'repOrigCanvas') s.repairUseOrigCanvas = !s.repairUseOrigCanvas;
     else if (d.dhold !== undefined) s.dials[+d.dhold].hold = !s.dials[+d.dhold].hold;
@@ -1871,6 +1903,7 @@ function bindInspector() {
     const el = e.target, s = S();
     if (el.type === 'range') rangeFill(el);
     if (el.id === 'durR') { s.sec = +el.value; s.frames = framesFor(s.sec); $('#durVal').innerHTML = durLabel(s.sec); const dn = $('#durN'); if (dn) dn.value = s.sec; save(); }
+    if (el.id === 'winR') { const wF = WIN_PRESETS[clamp(+el.value || 0, 0, WIN_PRESETS.length - 1)]; s.winFrames = wF; s.winOverlap = globalWinOv(); const wv = $('#winVal'), wh = $('#winHint'); if (wv) wv.textContent = winValText(wF); if (wh) { const wBig = wF > singleMaxF(); wh.className = 'hint' + (wBig ? ' warn' : ''); wh.textContent = wBig ? `当前 ${wF} 帧（约 ${(wF / FPS).toFixed(1)} 秒）超过估算显存档位，可能更吃显存或耗时增加。` : '窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧（约 6 秒）。'; } save(); }
     if (el.id === 'durN') { const v = Math.max(1, Math.round(+el.value || 1)); s.sec = v; s.frames = framesFor(v); $('#durVal').innerHTML = durLabel(v); const dr = $('#durR'); if (dr) { if (v > +dr.max) dr.max = v; dr.value = v; rangeFill(dr); } save(); }
     if (el.id === 'repPad') { s.repairPad = +el.value; const pv = $('#repPadV'); if (pv) pv.textContent = (+el.value).toFixed(1) + ' 秒'; save(); }
     if (el.id === 'repDen') { s.repairDenoise = +el.value; const dv = $('#repDenV'); if (dv) dv.textContent = (+el.value).toFixed(2); save(); }
@@ -1892,6 +1925,7 @@ function bindInspector() {
   box.addEventListener('change', e => {
     const el = e.target, s = S();
     if (el.id === 'durR') renderInspector();
+    if (el.id === 'winR') { renderInspector(); renderAssets(); }
     if (el.id === 'seed') s.seed = parseInt(el.value) || 0;
     if (el.id === 'inpG') inpOf(s).grow = clamp(parseInt(el.value) || 0, 0, 256);
     if (el.id === 'inpF') inpOf(s).feather = clamp(parseInt(el.value) || 0, 0, 256);
@@ -2698,7 +2732,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
-  if (req.window_frames && isNew()) { const uwb = (o && o.winBlend) || (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 3))); const wb = MULTISTEP.includes(sampler) ? 'pin' : (uwb === 'pin' || uwb === 'average' ? uwb : (uwb === 'warmup' ? `warmup:${wws}:5` : '')); if (wb) req.window_blend = wb; }
+  if (req.window_frames && isNew()) { const uwb = (o && o.winBlend) || (SETTINGS && SETTINGS.window_blend) || 'warmup', wws = Math.max(1, Math.min(50, Math.round(+(SETTINGS && SETTINGS.window_warmup_steps) || 2))); const wb = MULTISTEP.includes(sampler) ? 'pin' : (uwb === 'pin' || uwb === 'average' ? uwb : (uwb === 'warmup' ? `warmup:${wws}:5` : '')); if (wb) req.window_blend = wb; const wcd = SETTINGS && SETTINGS.window_carry_damp != null ? Math.max(0, Math.min(0.5, +SETTINGS.window_carry_damp)) : 0.15; if ((wb === 'pin' || wb.startsWith('warmup')) && wcd > 0) opts.push(`window-carry-damp=${wcd.toFixed(2)}`); }
   if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
   else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
@@ -2835,8 +2869,11 @@ function renderStatus() {
     const pvSrc = pvOk ? livePreviewUrl(cur) : '';
     let barPct = fills != null ? Math.max(2, fills * 100) : pct;
     const qLen = (STATUS.queue || []).length;
+    const wnWarmup = !!(WN && WN.seq > 0 && WN.steps > 0 && WN.seq < WN.steps);
     const wnAuto = WN && WN.blend === 'auto' ? '自动·' : '';
-    const wnMode = WN ? (WN.phase === 'joint' ? `${wnAuto}全段融合` : WN.phase === 'seq' ? `${wnAuto}逐窗接力` : '分窗口') : '';
+    const wnMode = WN ? (wnWarmup
+      ? (WN.phase === 'joint' ? 'warmup 2/2·融合' : WN.phase === 'seq' ? 'warmup 1/2·逐窗' : 'warmup 分窗')
+      : (WN.phase === 'joint' ? `${wnAuto}全段融合` : WN.phase === 'seq' ? `${wnAuto}逐窗接力` : '分窗口')) : '';
     const wnTot = WN ? (WN.total || WN.n * Math.max(1, WN.steps || 1)) : 0;
     const wnDone = WN ? (WN.done ?? Math.round((WN.frac || 0) * wnTot)) : 0;
     const wnJointMid = !!(WN && WN.phase === 'joint' && WN.w > 0 && !WN.step_done);
@@ -2844,8 +2881,8 @@ function renderStatus() {
       ? (wnJointMid ? `${wnMode} · 步 ${WN.s}/${WN.steps} · 窗 ${WN.w}/${WN.n}（${wnDone}/${wnTot}）` : `${wnMode} · 步 ${WN.s}/${WN.steps}（${wnDone}/${wnTot}）`)
       : (WN.phase === 'seq' ? `${wnMode} · 窗 ${WN.w}/${WN.n} · 步 ${WN.s}/${WN.steps}（${wnDone}/${wnTot}）` : `共 ${WN.n} 窗 · 准备采样`)) : '';
     let winShort = WN ? (WN.phase === 'joint'
-      ? (wnJointMid ? `融合 ${WN.s}/${WN.steps}·窗${WN.w}/${WN.n}` : `融合 ${WN.s}/${WN.steps}`)
-      : (WN.phase === 'seq' ? `窗 ${WN.w}/${WN.n}·步${WN.s}/${WN.steps}` : `共 ${WN.n} 窗`)) : '';
+      ? (wnJointMid ? `${wnWarmup ? '2/2 融合' : '融合'} ${WN.s}/${WN.steps}·窗${WN.w}/${WN.n}` : `${wnWarmup ? '2/2 融合' : '融合'} ${WN.s}/${WN.steps}`)
+      : (WN.phase === 'seq' ? `${wnWarmup ? '1/2 ' : ''}窗 ${WN.w}/${WN.n}·步${WN.s}/${WN.steps}` : `共 ${WN.n} 窗`)) : '';
     let winTrackHtml = (WN && WN.n > 1) ? (() => {
       const n = WN.n, S = Math.max(1, WN.steps || 1), showSegs = n <= 36;
       const segsHtml = showSegs ? Array.from({ length: n }, (_, k) => {
@@ -2864,8 +2901,13 @@ function renderStatus() {
             tip += `（已完成 ${WN.s || 0}/${S} 步）`;
           }
         } else if (WN.phase === 'seq') {
-          if (no < WN.w || (no === WN.w && WN.step_done)) { cls = 'done'; wPct = 100; tip += '（已完成）'; }
-          else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / Math.max(1, WN.seq || S), 0.12, 1) * 100); tip += `（步 ${WN.s}/${WN.seq || S}）`; }
+          if (wnWarmup) {
+            if (no < WN.w || (no === WN.w && WN.step_done)) { cls = ''; wPct = Math.round(clamp(WN.seq / S, 0.08, 1) * 100); tip += `（阶段 1 已完成 ${WN.seq}/${S} 步，待融合）`; }
+            else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / S, 0.06, 1) * 100); tip += `（阶段 1 步 ${WN.s}/${S}）`; }
+          } else {
+            if (no < WN.w || (no === WN.w && WN.step_done)) { cls = 'done'; wPct = 100; tip += '（已完成）'; }
+            else if (no === WN.w) { cls = 'cur'; wPct = Math.round(clamp((WN.s || 0) / S, 0.12, 1) * 100); tip += `（步 ${WN.s}/${S}）`; }
+          }
         }
         return `<span class="run-wseg ${cls}" title="${tip}"><i style="width:${wPct}%"></i></span>`;
       }).join('') : '';
@@ -2873,7 +2915,7 @@ function renderStatus() {
       if (idx > 2) labelL = `全部 ${n} 窗采样完成（共 ${wnTot} 单元）`;
       else if (WN.resumed) labelL = `已从断点恢复 · ${wnMode}（跳过前 ${WN.phase === 'joint' ? `${WN.s}/${S} 步` : `${WN.w}/${n} 窗`}）`;
       else if (WN.phase === 'joint') labelL = wnJointMid ? `${wnMode}：第 ${WN.s}/${S} 步 · 已扫过 ${WN.w}/${n} 窗${WN.w < n ? `（正在算第 ${WN.w + 1} 窗）` : ''}` : `${wnMode}：已完成第 ${WN.s}/${S} 步${WN.s < S ? `（进入第 ${WN.s + 1} 步）` : ''}`;
-      else if (WN.phase === 'seq') labelL = `${wnMode}：第 ${WN.w}/${n} 窗（本窗步 ${WN.s}/${WN.seq || S}）`;
+      else if (WN.phase === 'seq') labelL = wnWarmup ? `warmup 阶段 1/2（每窗前 ${WN.seq} 步）：第 ${WN.w}/${n} 窗 · 步 ${WN.s}/${S}` : `${wnMode}：第 ${WN.w}/${n} 窗（本窗步 ${WN.s}/${S}）`;
       const labelR = wnTot > 0 ? `总进度 ${wnDone}/${wnTot}` : `共 ${n} 窗`;
       return `${segsHtml ? `<div class="run-wtrack">${segsHtml}</div>` : ''}<div class="run-wmeta"><span>${labelL}</span><span>${labelR}</span></div>`;
     })() : '';
@@ -3413,8 +3455,10 @@ async function openSettings() {
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>长视频分窗跑法</b><span>auto：有引导用 joint、无引导用 seq。seq：逐窗跑完再接力。joint：每步全段加权融合。warmup（默认）：前 x 步用 5 帧短前缀 seq 定动作/服装，剩余步数切回 joint 抹平接缝并防后段劣化。从下一条任务起生效</span></div>
       <div class="ctl"><div class="seg" id="s_wblend">${[['auto', 'auto'], ['pin', 'seq'], ['average', 'joint'], ['warmup', 'warmup']].map(([v, n]) => `<button data-v="${v}" class="${(s.window_blend || 'warmup') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
-    <div class="set-row" id="s_wws_row" style="${(s.window_blend || 'warmup') === 'warmup' ? '' : 'display:none'}"><div class="t"><b>warmup 前置 seq 步数</b><span>混合分窗模式下，前 x 步走 seq（5 帧短前缀），剩余步数解除锁定走 joint 融合；默认 3 步</span></div>
-      <div class="ctl"><input class="inp num" type="number" id="s_wws" min="1" max="50" step="1" style="width:78px;text-align:center" value="${Math.max(1, Math.min(50, Math.round(+(s.window_warmup_steps) || 3)))}"></div></div>
+    <div class="set-row" id="s_wws_row" style="${(s.window_blend || 'warmup') === 'warmup' ? '' : 'display:none'}"><div class="t"><b>warmup 前置 seq 步数</b><span>混合分窗模式下，前 x 步走 seq（5 帧短前缀），剩余步数解除锁定走 joint 融合；默认 2 步</span></div>
+      <div class="ctl"><input class="inp num" type="number" id="s_wws" min="1" max="50" step="1" style="width:78px;text-align:center" value="${Math.max(1, Math.min(50, Math.round(+(s.window_warmup_steps) || 2)))}"></div></div>
+    <div class="set-row" id="s_wcd_row" style="${['warmup', 'pin'].includes(s.window_blend || 'warmup') ? '' : 'display:none'}"><div class="t"><b>carry 高频抑制</b><span>对跨窗接力的参考帧做轻度空间平滑，保留主体结构与色彩一致性、抑制长视频多窗接力后的高频噪点累积与过锐化劣化；0 关闭，范围 0~0.5，推荐 0.15</span></div>
+      <div class="ctl"><input class="inp num" type="number" id="s_wcd" min="0" max="0.5" step="0.05" style="width:78px;text-align:center" value="${s.window_carry_damp != null ? Math.max(0, Math.min(0.5, +s.window_carry_damp)).toFixed(2) : '0.15'}"></div></div>
     <div class="set-row"><div class="t"><b>长视频重叠帧</b><span>相邻窗口的重叠帧数（须满足 17n+5）：5 帧（≈0.2s）、22 帧（≈0.9s）、39 帧（≈1.6s，默认）。重叠越大衔接越稳、窗口数略增，从下一条任务起生效</span></div>
       <div class="ctl"><div class="seg" id="s_wov">${[[5, '5 帧'], [22, '22 帧'], [39, '39 帧']].map(([v, n]) => `<button data-v="${v}" class="${(WIN_OVS.includes(+s.window_overlap) ? +s.window_overlap : 39) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>出片提醒</b><span>页面在后台时用系统通知提醒</span></div><button class="toggle ${s.notify ? 'on' : ''}" id="s_notify"></button></div>
@@ -3476,7 +3520,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, crf: +segPick('s_crf'), window_blend: $('#s_wblend') ? segPick('s_wblend') : undefined, window_warmup_steps: $('#s_wws') ? Math.max(1, Math.min(50, Math.round(+$('#s_wws').value || 3))) : undefined, window_overlap: $('#s_wov') ? +segPick('s_wov') : undefined, text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, crf: +segPick('s_crf'), window_blend: $('#s_wblend') ? segPick('s_wblend') : undefined, window_warmup_steps: $('#s_wws') ? Math.max(1, Math.min(50, Math.round(+$('#s_wws').value || 2))) : undefined, window_carry_damp: $('#s_wcd') ? Math.max(0, Math.min(0.5, Number.isFinite(+$('#s_wcd').value) ? +$('#s_wcd').value : 0.15)) : undefined, window_overlap: $('#s_wov') ? +segPick('s_wov') : undefined, text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       renderInspector();
@@ -3518,8 +3562,9 @@ async function openSettings() {
   }, true));
   $('#s_vram').onchange = () => saveNow();
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
-  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wws_row') && $('#s_wblend')) $('#s_wws_row').style.display = segPick('s_wblend') === 'warmup' ? '' : 'none'; saveNow(); });
-  if ($('#s_wws')) { $('#s_wws').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wws').addEventListener('change', () => { const el = $('#s_wws'); el.value = Math.max(1, Math.min(50, Math.round(+el.value || 3))); saveNow(); }); }
+  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wblend')) { const wb = segPick('s_wblend'); if ($('#s_wws_row')) $('#s_wws_row').style.display = wb === 'warmup' ? '' : 'none'; if ($('#s_wcd_row')) $('#s_wcd_row').style.display = (wb === 'warmup' || wb === 'pin') ? '' : 'none'; } saveNow(); });
+  if ($('#s_wws')) { $('#s_wws').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wws').addEventListener('change', () => { const el = $('#s_wws'); el.value = Math.max(1, Math.min(50, Math.round(+el.value || 2))); saveNow(); }); }
+  if ($('#s_wcd')) { $('#s_wcd').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wcd').addEventListener('change', () => { const el = $('#s_wcd'), v = Number.isFinite(+el.value) ? Math.max(0, Math.min(0.5, +el.value)) : 0.15; el.value = v.toFixed(2); saveNow(); }); }
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   $('#s_sound').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });

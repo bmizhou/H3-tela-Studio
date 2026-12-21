@@ -290,8 +290,8 @@ async function askWinSplit(jobs, name) {
   toast(`已按 Shot 分成每个窗口一段${single ? '，提示词框里是分好的内容' : `（${done} 块）`}`, 'info', 4500);
   return true;
 }
-// 选的是整秒；H3 只能生成 17k+5 帧，实际按向上取整的帧数生成，出片后再裁回选的秒数
-const durLabel = sec => `${sec} 秒<small title="H3 只能生成 17k+5 帧：按 ${framesFor(sec)} 帧（${(framesFor(sec) / FPS).toFixed(2)} 秒）生成，出片后裁到 ${sec} 秒">生成 ${framesFor(sec)} 帧 · 裁到 ${sec} 秒</small>`;                                   // 超过 15 秒（362 帧）自动打开长视频分窗口
+// 选的是整秒；H3 只能生成 17k+5 帧，实际按向上取整的帧数生成，按实际长度出片，不裁切
+const durLabel = sec => `${sec} 秒<small title="H3 的帧数有固定规律（17k+5）：按 ${framesFor(sec)} 帧（${(framesFor(sec) / FPS).toFixed(2)} 秒）生成，成片按实际长度输出，不裁切">生成 ${framesFor(sec)} 帧</small>`;                                   // 超过 15 秒（362 帧）自动打开长视频分窗口
 const framesFor = sec => { const need = Math.max(22, Math.ceil((+sec || 0) * FPS - 0.5)); return 5 + Math.max(1, Math.ceil((need - 5) / 17)) * 17; };
 const trimFrames = v => { const { s, e } = trimOf(v); return framesFor(e - s); };
 const cutLen = v => { const { s, e } = trimOf(v); return Math.max(0.2, e - s); };
@@ -803,6 +803,59 @@ async function confirmTagRefs(prompts, t = tab) {
   });
 }
 const guideOf = (t = tab) => (ST[t].assets.video || [])[0];
+const guideFps = (t = tab) => { const g = guideOf(t); return Number(g && g.meta && g.meta.fps) || 0; };
+const canArbitraryPin = (t = tab) => { const g = guideOf(t); if (!g) return true; const f = guideFps(t); return f >= 23.9 && f <= 24.1; };
+const isPinNum = v => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+function effRefFrames() {
+  const g = guideOf('ref');
+  if (g) return Math.max(1, Math.round(cutLen(g) * FPS));
+  const s = ST.ref;
+  return Math.max(1, Math.round((+s.sec || 5) * FPS));
+}
+function pinLabel(x) {
+  if (!x || x.pin == null || x.pin === '') return '钉帧';
+  if (x.pin === 'first') return '锁首帧';
+  if (x.pin === 'last') return '锁尾帧';
+  if (isPinNum(x.pin)) return `锁#${x.pin}${canArbitraryPin() ? '' : '!'}`;
+  return '钉帧';
+}
+function pinTitle(x) {
+  if (!x || x.pin == null || x.pin === '') return '钉到指定帧：把这张图强制锁死在首帧、尾帧或指定帧（长视频分窗口时只锁定目标窗口对应帧）';
+  if (x.pin === 'first') return '已锁定第 0 帧（首帧）。点击可修改或取消';
+  if (x.pin === 'last') return '已锁定有效尾帧（自动对齐裁剪前的真实结尾帧）。点击可修改或取消';
+  if (isPinNum(x.pin)) return canArbitraryPin() ? `已锁定第 ${x.pin} 帧（24fps）。点击可修改或取消` : `当前参考视频为 ${guideFps()}fps（非 24fps），不允许指定任意帧号，请改为首帧/尾帧或取消`;
+  return '钉到指定帧';
+}
+function openPinMenu(btn, idx) {
+  const pics = S().assets.pics || [], x = pics[idx]; if (!x) return;
+  const setPin = val => {
+    if (val !== '' && val != null) {
+      if (x.promptOnly) { x.promptOnly = false; toast('钉帧图不能设为「仅提示」，已自动关闭仅提示', 'info', 2600); }
+      pics.forEach((o, j) => { if (j !== idx && o.pin === val) { o.pin = ''; toast(`已取消第 ${j + 1} 张图的重复钉帧`, 'info', 2200); } });
+    }
+    x.pin = val; save(); renderAssets();
+  };
+  const eff = effRefFrames(), allowAny = canArbitraryPin(), fps = guideFps();
+  const items = [
+    [x.pin ? '取消钉帧（恢复普通参考图）' : '✓ 不钉帧（普通参考图）', () => setPin(''), 'x'],
+    [(x.pin === 'first' ? '✓ ' : '') + '锁首帧（第 0 帧）', () => setPin('first'), 'lock'],
+    [(x.pin === 'last' ? '✓ ' : '') + `锁尾帧（第 ${Math.max(0, eff - 1)} 帧）`, () => setPin('last'), 'lock'],
+    '-',
+  ];
+  if (allowAny) {
+    items.push([(isPinNum(x.pin) ? `✓ 指定帧号（当前 #${x.pin}）…` : `指定任意帧号（0 ~ ${Math.max(0, eff - 1)}）…`), () => {
+      const raw = prompt(`输入要强制锁定的帧号（按 24fps 计，范围 0 ~ ${Math.max(0, eff - 1)}）：`, isPinNum(x.pin) ? String(x.pin) : '0');
+      if (raw === null) return;
+      const n = Number(raw.trim());
+      if (!Number.isInteger(n) || n < 0 || n >= eff) return toast(`帧号必须是 0 ~ ${Math.max(0, eff - 1)} 之间的整数`, 'err');
+      setPin(n === 0 ? 'first' : n);
+    }, 'frame']);
+  } else {
+    items.push([`仅 24fps 参考视频支持指定任意帧（当前 ${fps}fps）`, () => toast(`当前参考视频为 ${fps}fps，为避免帧率换算错位，仅开放锁定首帧和尾帧`, 'info', 3600), 'info']);
+  }
+  const r = btn.getBoundingClientRect();
+  menu(r.left, r.bottom + 4, items);
+}
 function trimOf(v) {
   const d = (v && v.meta && v.meta.duration) || 0;
   const tr = v.trim || { s: 0, e: Math.min(d, 15) };
@@ -858,9 +911,10 @@ function renderAssets() {
     } else if (sl.kind === 'image' && sl.multi) {
       if (!items.length && !ups.length) body = dropHtml(sl);
       else body = `<div class="thumbs" data-drop="${sl.key}">` + items.map((x, i) => `
-          <div class="th ${x.promptOnly && sl.key === 'pics' && cap('refsz') ? 'po-on' : ''}" draggable="true" data-th="${sl.key}:${i}" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入标签 · 拖动调整顺序 · 把图片拖到这张上是替换">
+          <div class="th ${x.promptOnly && sl.key === 'pics' && cap('refsz') ? 'po-on' : ''} ${tab === 'ref' && sl.key === 'pics' && x.pin !== undefined && x.pin !== '' && x.pin !== null ? ('pin-on' + (isPinNum(x.pin) && !canArbitraryPin() ? ' pin-warn' : '')) : ''}" draggable="true" data-th="${sl.key}:${i}" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入标签 · 拖动调整顺序 · 把图片拖到这张上是替换">
             <img src="${fileUrl(x.poster || x.path)}" alt="" draggable="false"><span class="tk">${esc(tk[sl.key][i])}</span>
             ${sl.key === 'pics' && cap('refsz') ? `<button class="po" data-po="${i}" title="${x.promptOnly ? '现在只给文本编码器看（不当画面参考）。点一下恢复成正常参考图' : '仅提示：这张图只给文本编码器看懂内容，不当画面参考（不占显存、不会照搬它的画面）'}">仅提示</button>` : ''}
+            ${tab === 'ref' && sl.key === 'pics' ? `<button class="pin-b" data-pin="${i}" title="${esc(pinTitle(x))}">${esc(pinLabel(x))}</button>` : ''}
             ${tab === 'img' && sl.key === 'pics' && x._origAsset ? `<span class="th-exp-tag" title="已扩图">扩</span>` : ''}
             ${tab === 'img' && sl.key === 'pics' ? `<div class="th-acts"><button class="th-act ${x._origAsset ? 'on' : ''}" data-img-edit="pics:${i}" title="编辑参考图：弹窗内可切换「遮罩绘制」或「画布扩图」">编辑</button></div>` : ''}
             <button class="rm" data-rm="${sl.key}:${i}">${ic('x', 's')}</button></div>`).join('')
@@ -1224,7 +1278,9 @@ function bindAssets() {
     const imEd = e.target.closest('[data-img-edit]');
     if (imEd) { e.stopPropagation(); const [k, i, m] = imEd.dataset.imgEdit.split(':'); return openImgEditor(k, +i, m || 'mask'); }
     const po = e.target.closest('[data-po]');
-    if (po) { e.stopPropagation(); const x = S().assets.pics[+po.dataset.po]; x.promptOnly = !x.promptOnly; save(); renderAssets(); return; }
+    if (po) { e.stopPropagation(); const x = S().assets.pics[+po.dataset.po]; x.promptOnly = !x.promptOnly; if (x.promptOnly && x.pin !== undefined && x.pin !== '' && x.pin !== null) { x.pin = ''; toast('已设为仅提示，自动取消钉帧', 'info', 2200); } save(); renderAssets(); return; }
+    const pinB = e.target.closest('[data-pin]');
+    if (pinB) { e.stopPropagation(); openPinMenu(pinB, +pinB.dataset.pin); return; }
     const rm = e.target.closest('[data-rm]');
     if (rm) { e.stopPropagation(); const [k, i] = rm.dataset.rm.split(':'); S().assets[k].splice(+i, 1); save(); renderAll(); return; }
     const pl = e.target.closest('[data-play]');
@@ -1815,6 +1871,11 @@ function renderInspector() {
     ${isNew() ? (() => { const [dv, da] = (pr.shift || '12/3').split('/'); return `<div class="row"><label class="f" style="flex:1"><div class="lb">视频 sigma 偏移</div><input class="inp num" type="number" step="0.1" min="0.1" id="shiftV" value="${s.shiftV}" placeholder="${dv}"></label>
     <label class="f" style="flex:1"><div class="lb">音频 sigma 偏移</div><input class="inp num" type="number" step="0.1" min="0.1" id="shiftA" value="${s.shiftA}" placeholder="${da}"></label></div>
     <div class="hint">就是 ComfyUI 里 MiniMax H3 SigmaShift 节点的两个数（shift_video / shift_audio）。音频的 sigma 由视频的 sigma 按这两个数换算：音频偏移越大，声音越晚定型、越跟着画面走；越小越早定型。${knotsOf() ? '这个预设自带 sigma 表，视频偏移只影响换算出来的音频 sigma 和 ControlNet 的生效区间。' : '没有自带 sigma 表时，视频偏移也决定视频的 sigma 表。'}留空跟随预设（${dv}/${da}）。</div>`; })() : ''}
+    ${cap('guide') ? (() => { const cv = s.cfg !== '' ? +s.cfg : +(pr.cfg ?? 1), on = cv > 1;
+      const sel = (id, cur, L) => `<select class="inp" id="${id}">${L.map(([v, n]) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${n}</option>`).join('')}${cur && !L.some(([v]) => v === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : ''}</select>`;
+      return `<div class="row"><label class="f" style="flex:1"><div class="lb">引导方式</div>${sel('guideSel', s.guide || '', [['', '默认（普通 CFG）'], ['zero-star', 'zero-star'], ['tcfg', 'tcfg'], ['zero-star,tcfg', 'zero-star + tcfg'], ['zero-star,tcfg,norm=1.0', 'zero-star + tcfg + norm'], ['apg', 'APG']])}</label>
+      <label class="f" style="flex:1"><div class="lb">SLG 跳层引导</div>${sel('slgSel', s.slg || '', [['', '关'], ['7,8,9', '第 7–9 层'], ['7,8,9:scale=2.5:range=0.1..0.5', '第 7–9 层 · 强度 2.5 · 前半程']])}</label></div>
+      <div class="hint ${(s.guide || s.slg) && !on ? 'warn' : ''}">给 CFG 换一种算法，减少高 CFG 下的过饱和、画面发脏；SLG 跳过几层再对比一次，加强结构和细节。都要 CFG 大于 1 才起作用${on ? '' : '：现在 CFG 是 1，生成时会自动去掉这两项'}。长视频分窗口时 CFG 固定为 1，也用不上。</div>`; })() : ''}
   </div>`;
   h = moreTabs(h) + h;
   const flip = segSnap(box);
@@ -1934,6 +1995,8 @@ function bindInspector() {
     if (el.id === 'cfg') s.cfg = el.value === '' ? '' : +el.value;
     if (el.id === 'shiftV') s.shiftV = el.value === '' || !(+el.value > 0) ? '' : +el.value;
     if (el.id === 'shiftA') s.shiftA = el.value === '' || !(+el.value > 0) ? '' : +el.value;
+    if (el.id === 'guideSel') { s.guide = el.value; save(); renderInspector(); }
+    if (el.id === 'slgSel') { s.slg = el.value; save(); renderInspector(); }
     if (el.id === 'awS') s.audioWin.s = Math.max(0, +el.value || 0);
     if (el.id === 'awE') s.audioWin.e = el.value === '' ? '' : Math.max(0, +el.value);
     if (el.id === 'lupSc') { s.up.scale = clamp(+el.value || 1.5, 1, 4); save(); renderInspector(); }
@@ -2311,9 +2374,59 @@ function upsMenu(x, y, h) {
     toast(r.ok ? `${n} 超分已排进队列，放大的会作为新的一条出现在历史里` : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll();
   }, 'max']));
 }
+// 表单弹窗：确定时返回 { 名字: 值 }（带 name 的输入框、下拉、勾选；seg 按钮组用 data-seg + data-v），取消返回 false
+function formBox(title, { sub = '', html = '', ok = '确定' } = {}) {
+  return new Promise(res => {
+    const el = document.createElement('div'); el.className = 'ask';
+    el.innerHTML = `<div class="ask-box mini form-box" role="dialog" aria-modal="true" style="width:min(560px,92vw)"><h3>${esc(title)}</h3>${sub ? `<p>${esc(sub)}</p>` : ''}${html}
+      <div class="ask-foot"><button class="gbtn" data-k="x">取消</button><button class="gbtn ask-ok" data-k="ok">${esc(ok)}</button></div></div>`;
+    const vals = () => { const o = {};
+      $$('[name]', el).forEach(i => { o[i.name] = i.type === 'checkbox' ? i.checked : i.value; });
+      $$('[data-seg]', el).forEach(g => { const b = $('button.on', g); o[g.dataset.seg] = b ? b.dataset.v : ''; }); return o; };
+    const done = v => { el.remove(); removeEventListener('keydown', key, true); res(v); };
+    const key = e => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); done(false); }
+      else if (e.key === 'Enter' && !e.isComposing && e.target.tagName !== 'TEXTAREA') { e.stopPropagation(); e.preventDefault(); done(vals()); } };
+    el.onclick = e => {
+      const sb = e.target.closest('[data-seg] button'); if (sb) { $$('button', sb.parentNode).forEach(x => x.classList.toggle('on', x === sb)); return; }
+      const b = e.target.closest('[data-k]'); if (e.target === el || (b && b.dataset.k === 'x')) return done(false); if (b) done(vals()); };
+    addEventListener('keydown', key, true);
+    document.body.appendChild(el);
+    const f = $('textarea, input', el); if (f) f.focus();
+  });
+}
+const segHtml = (name, opts, cur) => `<div class="seg" data-seg="${name}">${opts.map(([v, n]) => `<button type="button" data-v="${v}" class="${String(cur) === String(v) ? 'on' : ''}">${n}</button>`).join('')}</div>`;
+async function extendBox(h) {
+  const r0 = h.request || {}, hasAudio = !!(h.out_meta && h.out_meta.audio), pics = (r0.refs || []).filter(x => /\.(png|jpe?g|webp|bmp)(:|$)/i.test(x)).length;
+  const v = await formBox('续写这条视频', { ok: '开始续写',
+    sub: '把这条成片的结尾交给 tela 当开头，接着往后生成，衔接处画面和声音都是连着的。做完把原片接在前面，存成一整条新的放进历史，原片保留。',
+    html: `<div class="f"><div class="lb">接下来发生什么</div><textarea class="inp" name="prompt" rows="5" style="width:100%;resize:vertical">${esc(r0.prompt || '')}</textarea>
+      <div class="hint">默认是原来的提示词，改成接下来的动作、台词和镜头。</div></div>
+      <div class="row"><label class="f" style="flex:1"><div class="lb">往后续多长（秒）</div><input class="inp num" type="number" name="sec" min="1" max="20" step="0.5" value="5"></label>
+      <div class="f" style="flex:1.4"><div class="lb">接续长度（从原片结尾拿多少当开头）</div>${segHtml('tail', [[39, '1.6 秒'], [90, '3.8 秒']], 39)}</div></div>
+      <div class="row"><div class="f" style="flex:1"><div class="lb">声音</div>${segHtml('sound', [['generate', '生成'], ['none', '无声']], 'generate')}</div>
+      <div class="f" style="flex:1.4"><div class="lb">&nbsp;</div><label class="chk"><input type="checkbox" name="audio" ${hasAudio ? 'checked' : 'disabled'}> 接上原片结尾的声音${hasAudio ? '' : '（原片没有声音）'}</label>
+      ${pics ? `<label class="chk"><input type="checkbox" name="pics" checked> 沿用原来的 ${pics} 张人物图</label>` : ''}</div></div>
+      <div class="hint">接续越长衔接越稳，但新内容占的比例小一些。画面大小跟原片一样；主模型、LoRA、采样设置都沿用这一条的。</div>` });
+  if (!v) return;
+  const r = await api('/api/extend', { id: h.id, params: { prompt: v.prompt, sec: +v.sec || 5, tail: +v.tail || 39, sound: v.sound || 'generate', audio: !!v.audio, pics: v.pics !== false } });
+  toast(r.ok ? '续写已排进队列，接好的整条会作为新的一条出现在历史里' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4800); if (r.ok) poll();
+}
+async function dubBox(h) {
+  const v = await formBox('重新配音', { ok: '开始配音',
+    sub: '画面一帧不动（原视频直接复制，不重新编码），只按下面的描述生成新的声音。做好的作为新的一条放进历史，原片保留。',
+    html: `<div class="f"><div class="lb">要什么声音</div><textarea class="inp" name="prompt" rows="5" style="width:100%;resize:vertical" placeholder="例如：雨打在石板路上，远处车流声，皮鞋脚步声由近及远。人物说话就把台词写出来。"></textarea></div>
+      <div class="hint">不能和超分、二采、局部重绘、修脸、ControlNet 一起用；长视频比较占显存。</div>` });
+  if (!v) return;
+  if (!String(v.prompt || '').trim()) return toast('写一下要什么声音', 'err');
+  const r = await api('/api/dub', { id: h.id, params: { prompt: v.prompt } });
+  toast(r.ok ? '配音已排进队列，配好的会作为新的一条出现在历史里' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4800); if (r.ok) poll();
+}
 async function resultAction(a, h) {
   if (a === 'star') { h.star = !h.star; await api('/api/history/star', { id: h.id, star: h.star }); renderResbar(selItem()); renderDock(true); }
   if (a === 'again') {
+    // 续写 / 配音出来的那条：再来 = 对原片重新做一次（弹窗里改提示词）
+    const base = HIST.find(x => x.id === (h.extend_of || h.dub_of));
+    if (base) return h.extend_of ? extendBox(base) : dubBox(base);
     // 修脸出来的那条：再来 = 对原片再修一次
     if (h.fix_of && HIST.some(x => x.id === h.fix_of)) { const r = await api('/api/facefix', { id: h.fix_of }); toast(r.ok ? '对原片再修一次，已排进队列' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); return; }
     await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand,
@@ -2649,6 +2762,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
     if (s.assets.last[0]) req.last_frame = s.assets.last[0].path;
   } else {
     const refs = [];
+    req._picItems = [];
     T.slots.forEach(sl => s.assets[sl.key].forEach((x, i) => {
       if (i >= slotMax(sl) || sl.plain) return;             // 换回旧引擎后，多出来的音频不发；遮罩、底图不算参考素材
       if (tab === 'repair' && sl.key === 'video') return;   // 视频局部重绘：待修补视频当夹心底片，不放进 refs
@@ -2657,6 +2771,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
       if (o && sl.key === 'pics' && o.pics && !o.pics.includes(i + 1)) return;
       if (o && sl.kind === 'video' && (!o.video || o.pass)) return;
       if (sl.key === 'vids') return refs.push(x.path + (x.mp ? ':' + x.mp : '') + (T.window && s.winOn && x.win ? ':w' + x.win : ''));
+      if (sl.key === 'pics') req._picItems.push({ x, i });
       // 参考图：读入大小（match 是 tela 默认，不用写）、只给文本编码器看（:prompt，Remake 不支持）
       if (sl.key === 'pics' && cap('refsz')) return refs.push(x.path + (s.refSize === 'max' ? ':max' : '') + (x.promptOnly && pr.id !== 'remake' ? ':prompt' : ''));
       refs.push(x.path);
@@ -2705,16 +2820,14 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
   } else if (g && o && o.pass) {
     trim = { path: g.path, start: o.video.s, end: o.video.e };
   } else if (g) {
-    // 参考片段按「要生成的帧数」截（比选区多出不到一秒），成片出来后再裁回选区的长度
-    const tr = trimOf(g), need = trimFrames(g) / FPS, cl = cutLen(g);
+    // 参考片段按「要生成的帧数」截（比选区多出不到一秒），成片按实际 17k+5 长度输出，不裁切尾巴
+    const tr = trimOf(g), need = trimFrames(g) / FPS;
     trim = { path: g.path, start: tr.s, end: Math.min(tr.d, tr.s + need + 0.05), need };
-    if (need - cl > 0.02) cut = +cl.toFixed(3);
   }
   if (tab !== 'repair' && tab !== 'stitch') {
     const sz = currentSize(); if (sz.size) req.size = sz.size;
     if (!T.image) req.frames = o ? (o.frames || (g ? trimFrames(g) : framesFor(o.len))) : refFrames();
-    if (o && !o.frames && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
-    if (!o && !g && !T.image && req.frames / FPS - s.sec > 0.02) cut = s.sec;     // 选的整秒数比生成的帧短：出片后裁回去
+    // 选的整秒数与 H3 17k+5 实际帧数不一致时，按实际生成长度出片，不再强行裁切尾巴
     if (T.audio) req.audio = (o && o.audio) || s.audio;
     if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
     if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
@@ -2741,6 +2854,37 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块或长片接�
     opts.push(`shift=${v}/${a}`);
   }
   if (pr.opts) opts.push(...pr.opts);
+  if (cap('guide') && +(req.cfg ?? cfg ?? 1) > 1) { if (s.guide) opts.push('guidance=' + s.guide); if (s.slg) opts.push('slg=' + s.slg); }
+  const picItems = req._picItems || []; delete req._picItems;
+  if (tab === 'ref' && picItems.length) {
+    const totalF = Math.max(1, +req.frames || 1);
+    const effF = g ? Math.max(1, Math.round(cutLen(g) * FPS)) : (cut ? Math.max(1, Math.round(cut * FPS)) : totalF);
+    const allowAny = canArbitraryPin();
+    const resolved = [];
+    const used = new Set();
+    let anyPin = false;
+    for (const { x, i } of picItems) {
+      const p = x.pin;
+      if (p === undefined || p === '' || p === null) { resolved.push('none'); continue; }
+      if (x.promptOnly && pr.id !== 'remake') throw new Error(`第 ${i + 1} 张参考图同时开了「仅提示」和钉帧，请取消其中一个`);
+      let idx;
+      if (p === 'first') idx = 0;
+      else if (p === 'last') idx = Math.min(totalF - 1, Math.max(0, effF - 1));
+      else if (isPinNum(p)) {
+        if (!allowAny) throw new Error(`当前参考视频为 ${guideFps()}fps（非 24fps），只允许锁定首帧或尾帧；请修改第 ${i + 1} 张参考图的钉帧设置`);
+        if (p < 0 || p >= totalF) throw new Error(`第 ${i + 1} 张参考图钉帧 #${p} 超出本次生成总帧数（0 ~ ${totalF - 1}）`);
+        idx = p;
+      } else { resolved.push('none'); continue; }
+      if (req.first_frame && idx === 0) throw new Error('已指定首帧，不能再把参考图钉到第 0 帧');
+      if (req.last_frame && idx === totalF - 1) throw new Error('已指定尾帧，不能再把参考图钉到最后一帧');
+      if (used.has(idx)) throw new Error(`多张参考图钉到了同一个帧号（#${idx}），请修改后再生成`);
+      used.add(idx); anyPin = true; resolved.push(String(idx));
+    }
+    if (anyPin) {
+      if (inpOn === 'face' || (inpOn && I.facefix)) throw new Error('FaceFix 不能与参考图钉帧同时开启，请取消钉帧或关闭 FaceFix');
+      opts.push('pins=' + resolved.join(','));
+    }
+  }
   if (opts.length) req.options = opts;
   const extras = extrasOf(s, pr);
   const n = T.image ? s.count : 1, seed0 = s.seedLock ? +s.seed : -1;
@@ -3218,6 +3362,9 @@ function bindDock() {
     if (h.status === 'done' && isNew() && !isImg(h.out)) items.push(['局部修补（坏段夹心重绘）', () => resultAction('repair', h), 'scissors']);
     if (h.status === 'done' && isNew()) items.push(['修脸（FaceFix）', () => resultAction('fix', h), 'users']);
     if (h.status === 'done' && cap('ups')) items.push(['超分…', () => upsMenu(e.clientX, e.clientY, h), 'max']);
+    const isVid = h.status === 'done' && h.out && !/\.png$/i.test(h.out);
+    if (isVid && cap('extend')) items.push(['续写…', () => extendBox(h), 'redo']);
+    if (isVid && cap('dub')) items.push(['重新配音…', () => dubBox(h), 'mic']);
     if (h.status === 'done') items.push([h.star ? '取消收藏' : '收藏', () => resultAction('star', h), 'star'], ['打开所在文件夹', () => api('/api/open', { path: h.out }), 'folder'], ['下载', () => { location.href = fileUrl(h.out, 1); }, 'download']);
     items.push(['查看发给 tela 的参数', () => openText('任务参数', JSON.stringify({ 用户写的提示词: h.request && h.request.prompt, 自动补齐: !!h.prompt_sent, profile: h.profile, trim: h.trim, cut: h.cut, request: h.request_sent || h.request, result: h.result, error: h.error, ...(h.error_raw ? { tela原文: h.error_raw } : {}) }, null, 2)), 'doc'], '-',
       ['删除…', () => askDelete([h]), 'trash', 'danger']);
@@ -3441,12 +3588,118 @@ document.addEventListener('click', async e => {
   const t = b.dataset.mcpcp === 'cc' ? `claude mcp add h3-tela-studio -- "${m.python}" "${m.script}"` : mcpJson(m);
   try { await navigator.clipboard.writeText(t); toast(b.dataset.mcpcp === 'cc' ? '已复制，在终端里运行这行命令' : '已复制，粘贴进 AI 客户端的 MCP 配置文件'); } catch (err) { openText('MCP 配置', t); }
 });
+// ---------------------------------------------------------------- 深度模型状态（人脸白模）
+let DEPTH = null;
+async function loadDepth() { try { DEPTH = await api('/api/depth'); } catch (e) { DEPTH = null; } }
+document.addEventListener('click', e => {
+  if (!e.target.closest('[data-depthget]')) return;
+  const u = (DEPTH && DEPTH.link) || 'https://huggingface.co/depth-anything/Depth-Anything-V2-Large';
+  api('/api/open_url', { url: u }).then(x => { if (!x || !x.ok) toast(u, 'info', 9000); }).catch(() => toast(u, 'info', 9000));
+});
+// ---------------------------------------------------------------- 配套 Skills：装进本机的 AI 客户端
+let SKILLS = [];
+const SK_STATE = { current: ['已是最新', 'ok'], outdated: ['可更新', 'up'], newer: ['比软件里的新', 'ok'], missing: ['没装', ''], no_client: ['这台电脑没有', 'off'] };
+const skSum = sk => {
+  const cl = sk.clients.filter(c => c.state !== 'no_client'), inst = cl.filter(c => ['current', 'outdated', 'newer'].includes(c.state)), up = cl.filter(c => c.state === 'outdated');
+  if (!cl.length) return '这台电脑上没找到能装的 AI 客户端';
+  if (!inst.length) return `找到 ${cl.length} 个客户端，还没装`;
+  return `已装到 ${inst.length} 个客户端` + (up.length ? ` · <em>${up.length} 个可更新</em>` : '');
+};
+const skOld = sk => sk.clients.some(c => c.state === 'outdated');
+function skItems() {
+  let known = null; try { known = JSON.parse(localStorage.getItem('h3tela_sk_known') || 'null'); } catch (e) {}
+  if (!Array.isArray(known)) { known = SKILLS.map(s => s.id); if (known.length) localStorage.setItem('h3tela_sk_known', JSON.stringify(known)); }
+  const out = [];
+  for (const sk of SKILLS) {
+    if (!known.includes(sk.id)) out.push('new:' + sk.id + '@' + sk.digest);
+    sk.clients.forEach(c => { if (c.state === 'outdated') out.push(sk.id + '@' + sk.digest + ':' + c.id); });
+  }
+  return out;
+}
+function skDot() {
+  let seen = []; try { seen = JSON.parse(localStorage.getItem('h3tela_sk_seen') || '[]'); } catch (e) {}
+  const on = skItems().some(i => !seen.includes(i));
+  $('#bSet').classList.toggle('has-sk', on);
+  const t = $('.set-tabs [data-stab="skills"]'); if (t) t.classList.toggle('has-dot', on);
+}
+function skSeen() {
+  if (!SKILLS.length) return;
+  localStorage.setItem('h3tela_sk_seen', JSON.stringify(skItems())); localStorage.setItem('h3tela_sk_known', JSON.stringify(SKILLS.map(s => s.id))); skDot();
+}
+async function skBoot() { try { const r = await api('/api/skills'); if (r && r.ok) { SKILLS = r.skills || []; skDot(); } } catch (e) {} }
+function renderSkillGrid() {
+  skDot();
+  const g = $('#skGrid'); if (!g) return;
+  if (!SKILLS.length) { g.innerHTML = '<div class="hint">软件里没有找到配套 Skills（assets\\skills）。</div>'; return; }
+  g.innerHTML = SKILLS.map(sk => `<button class="sk-card${skOld(sk) ? ' sk-new' : ''}" data-skill="${esc(sk.id)}">${skOld(sk) ? '<i class="sk-upd">有更新</i>' : ''}
+    <div class="sk-cover sk-${esc(sk.cover)}">${sk.cover ? `<img src="/static/brand/skills/${esc(sk.cover)}.webp" alt="" loading="lazy">` : ''}</div>
+    <div class="sk-body"><div class="sk-meta"><span class="sk-tag">${esc(sk.tag)}</span>${sk.version ? `<span class="sk-ver">v${esc(sk.version)}</span>` : ''}</div>
+    <b>${esc(sk.title)}</b><span class="sk-sum">${skSum(sk)}</span>
+    <span class="sk-go">${ic('download', 's')}安装到客户端</span></div></button>`).join('');
+  g.onclick = e => { const c = e.target.closest('[data-skill]'); if (c) skillBox(c.dataset.skill); };
+}
+async function loadSkills() {
+  const r = await api('/api/skills'); SKILLS = (r && r.skills) || []; renderSkillGrid();
+  const p = $('.set-pane[data-pane="skills"]'); if (p && !p.hidden) skSeen();
+}
+function skillBox(id) {
+  const el = document.createElement('div'); el.className = 'ask';
+  const busy = new Set();
+  const draw = () => {
+    const sk = SKILLS.find(x => x.id === id); if (!sk) return el.remove();
+    const can = sk.clients.filter(c => c.state === 'missing' || c.state === 'outdated');
+    el.innerHTML = `<div class="ask-box sk-box" role="dialog" aria-modal="true">
+      <div class="sk-head"><div class="sk-thumb sk-${esc(sk.cover)}">${sk.cover ? `<img src="/static/brand/skills/${esc(sk.cover)}.webp" alt="">` : ''}</div>
+        <div><h3>${esc(sk.title)}${sk.version ? `<span class="sk-ver">v${esc(sk.version)}</span>` : ''}</h3><p>${esc(sk.desc)}</p></div>
+        <button class="sk-x" data-k="x" title="关闭">${ic('x', 's')}</button></div>
+      <div class="sk-sub">选要装到哪个客户端。装过的会先把旧的备份到软件的 data\\skill-backups，再换成新的；装好后重开那个客户端才会读到。</div>
+      <div class="sk-clients">${sk.clients.map(c => { const [t, cls] = SK_STATE[c.state] || [c.state, ''], b = busy.has(c.id), inst = ['current', 'outdated', 'newer'].includes(c.state);
+        return `<div class="sk-cl ${c.state === 'no_client' ? 'off' : ''}" title="${esc(c.full)}${c.dir ? '\n' + esc(c.dir) : ''}">
+          <div class="sk-logo"><img src="/api/skills/logo?id=${esc(c.id)}" alt="" onerror="this.remove()"><i>${esc(c.label.slice(0, 1))}</i></div>
+          <div class="sk-cl-t"><b>${esc(c.label)}</b><span class="sk-st ${cls}">${t}${inst && c.version ? ' · v' + esc(c.version) : ''}</span></div>
+          <div class="sk-cl-b">${c.state === 'no_client' ? '' : b ? '<span class="sk-wait">处理中…</span>'
+            : `<button class="gbtn ${c.state === 'current' || c.state === 'newer' ? '' : 'ask-ok'}" data-act="install" data-c="${esc(c.id)}">${c.state === 'missing' ? '安装' : c.state === 'outdated' ? '更新' : '重装'}</button>`
+              + (inst ? `<button class="gbtn sk-del" data-act="uninstall" data-c="${esc(c.id)}" title="卸载（挪到备份里，不直接删）">${ic('trash', 's')}</button>` : '')}</div></div>`; }).join('')}</div>
+      <div class="ask-foot"><a class="gbtn" href="/api/skills/zip?id=${encodeURIComponent(sk.id)}" download>${ic('download', 's')}下载压缩包</a><span class="grow"></span>
+        ${can.length ? `<button class="gbtn ask-ok" data-act="all">一键装到 ${can.length} 个客户端</button>` : '<button class="gbtn" data-k="x">完成</button>'}</div></div>`;
+  };
+  const run = async (act, cids) => {
+    const sk = SKILLS.find(x => x.id === id);
+    if (act === 'uninstall') {
+      const c = sk.clients.find(x => x.id === cids[0]);
+      if (!(await askBox(`从 ${c.label} 卸载「${sk.title}」？`, { sub: '整个文件夹挪到软件的 data\\skill-backups 里，不直接删，想恢复可以挪回去。', ok: '卸载', danger: true }))) return;
+    }
+    cids.forEach(c => busy.add(c)); draw();
+    const done = [], bad = [];
+    for (const c of cids) {
+      const r = await api('/api/skills/' + act, { skill: id, client: c });
+      busy.delete(c);
+      if (r && r.ok) { done.push(r.client || c); if (r.skills) SKILLS = r.skills; } else bad.push(((sk.clients.find(x => x.id === c) || {}).label || c) + '：' + ((r && r.error) || '失败'));
+      draw();
+    }
+    renderSkillGrid();
+    if (bad.length) toast(bad.join('；'), 'err', 6000);
+    else if (done.length) toast(act === 'uninstall' ? `已从 ${done.join('、')} 卸载` : `已装到 ${done.join('、')}，重开客户端后生效`, 'ok', 4200);
+  };
+  const key = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  const close = () => { el.remove(); removeEventListener('keydown', key, true); };
+  el.onclick = e => {
+    if (e.target === el || e.target.closest('[data-k="x"]')) return close();
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    const sk = SKILLS.find(x => x.id === id);
+    if (b.dataset.act === 'all') return run('install', sk.clients.filter(c => c.state === 'missing' || c.state === 'outdated').map(c => c.id));
+    run(b.dataset.act, [b.dataset.c]);
+  };
+  addEventListener('keydown', key, true);
+  draw(); document.body.appendChild(el);
+}
 async function openSettings() {
   const r = await api('/api/settings'); const s = r.settings || {};
+  if (r.depth) DEPTH = r.depth;
   const ptab = localStorage.getItem('h3tela_settab') || 'gen';
   openDrawer('设置', `
     <div class="upd" id="updBox"></div>
-    <div class="set-tabs" role="tablist"><button data-stab="gen" class="${ptab === 'gen' ? 'on' : ''}">常规</button><button data-stab="gpu" class="${ptab === 'gpu' ? 'on' : ''}">显卡与速度</button><button data-stab="model" class="${ptab === 'model' ? 'on' : ''}">模型精度</button><button data-stab="cache" class="${ptab === 'cache' ? 'on' : ''}">缓存</button><button data-stab="ai" class="${ptab === 'ai' ? 'on' : ''}">AI 控制</button></div>
+    <div class="set-tabs" role="tablist"><button data-stab="gen" class="${ptab === 'gen' ? 'on' : ''}">常规</button><button data-stab="gpu" class="${ptab === 'gpu' ? 'on' : ''}">显卡与速度</button><button data-stab="model" class="${ptab === 'model' ? 'on' : ''}">模型精度</button><button data-stab="cache" class="${ptab === 'cache' ? 'on' : ''}">缓存</button><button data-stab="ai" class="${ptab === 'ai' ? 'on' : ''}">AI 控制</button><button data-stab="skills" class="${ptab === 'skills' ? 'on' : ''}">配套 Skills</button></div>
     <div class="set-pane" data-pane="gen" ${ptab === 'gen' ? '' : 'hidden'}>
     <div class="set-col"><b>模型目录</b><span>留空 = 用本程序文件夹里的 models（把模型包解压到那里，结构和 ComfyUI 的 models 一样：diffusion_models、loras、text_encoders、vae…）。也可以填别处的 models 文件夹，比如 ComfyUI 的；文本编码器和 VAE 名字不一样（比如 uncensored 版）会自动认</span><input class="inp" id="s_models" value="${esc(s.models_dir)}" placeholder="${esc(r.own_models || '')}">
       <span class="set-warn" id="s_mwarn" ${modelsNote(r) ? '' : 'hidden'}>${esc(modelsNote(r))}</span></div>
@@ -3480,6 +3733,12 @@ async function openSettings() {
       <div class="ctl"><div class="seg" id="s_spark">${[['on', '开（快）'], ['off', '关（画质优先）']].map(([v, n]) => `<button data-v="${v}" class="${(s.spark || 'on') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     ${cap('reblock') ? `<div class="set-row"><div class="t"><b>Spark 分块复用</b><span>Spark 开着时，相邻几步沿用上一步的分块结果，少算一点、更快。默认由 tela 决定；画面有异常再关掉试试</span></div>
       <div class="ctl"><div class="seg" id="s_reuse">${[['auto', '默认'], ['on', '开'], ['off', '关']].map(([v, n]) => `<button data-v="${v}" class="${(s.spark_reuse || 'auto') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>` : ''}
+    ${cap('spectral') ? `<div class="set-row"><div class="t"><b>Spectral 提速</b><span>前几步先用小画面算，后面恢复原尺寸，tela 实测快约 26%–29%，不多占显存。“极速”连参考图、参考视频一起缩，再快 7%–10%。分窗口、续写、重绘、二采、Remake 这类不兼容的任务自动不开</span></div>
+      <div class="ctl"><div class="seg" id="s_spec">${[['off', '关'], ['on', '开'], ['speed', '极速']].map(([v, n]) => `<button data-v="${v}" class="${(s.spectral || 'off') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>` : ''}
+    ${cap('liteca') ? `<div class="set-row"><div class="t"><b>LiteCa 步数缓存</b><span>多步生成时复用前几步的结果，tela 实测快 1.7–1.8 倍。只对「标准 25 步」这类 10 步以上的写法有用；Turbo 8 步、分窗口、ControlNet 自动不开</span></div>
+      <div class="ctl"><div class="seg" id="s_lite">${[['off', '关'], ['liteca', '开']].map(([v, n]) => `<button data-v="${v}" class="${(s.step_cache || 'off') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>` : ''}
+    ${cap('nvenc') ? `<div class="set-row"><div class="t"><b>成片编码</b><span>显卡编码（NVENC）出片更快，画质和 CPU 编码几乎一样（tela 测 47 dB）；显卡编码用不了时自动退回 CPU。要裁尾巴的片子仍用 CPU 无损中转</span></div>
+      <div class="ctl"><div class="seg" id="s_enc">${[['libx264', 'CPU'], ['nvenc', '显卡']].map(([v, n]) => `<button data-v="${v}" class="${(s.video_codec || 'libx264') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>` : ''}
     <div class="set-col"><b>额外启动参数</b><span>原样加在 tela serve 后面，例如 --cuda-graph auto</span><input class="inp" id="s_extra" value="${esc(s.extra_args)}" placeholder="可留空"></div>
     </div>
     <div class="set-pane" data-pane="model" ${ptab === 'model' ? '' : 'hidden'}>
@@ -3494,6 +3753,9 @@ async function openSettings() {
       <select class="inp" id="s_vaeF">${(() => { const L = (r.vae && r.vae.files) || [], cur = s.vae_file || '';
         return `<option value="">自动扫描（默认）</option>` + L.map(x => `<option value="${esc(x.name)}" ${cur === x.name ? 'selected' : ''}>${x.level === 'no' ? '✗ ' : '✓ '}${esc(x.name)}${x.level === 'no' ? '（用不了）' : '（' + x.kind + '）'}</option>`).join('')
           + (cur && !L.some(x => x.name === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}（文件不在了）</option>` : ''); })()}</select></div>
+    ${(() => { const D = r.depth || {}; return `<div class="set-col"><b>人脸白模的深度模型</b><span>人物预处理页选「原片人脸白模」时要用 Depth-Anything-V2 Large（${esc(D.hint || 'depth_anything_v2_vitl.pth')}，约 1.3 GB，和 ComfyUI 里深度节点用的是同一个文件）。软件不带这个模型：自己下载后放进模型目录的 depthanything 文件夹会自动找到；放在别处就把文件的完整路径填在这里</span>
+      <input class="inp" id="s_depth" list="s_depthL" value="${esc(D.chosen || '')}" placeholder="${esc(D.use ? '留空 = 自动：' + D.use : '留空 = 在模型目录里找')}"><datalist id="s_depthL">${(D.files || []).map(f => `<option value="${esc(f)}">`).join('')}</datalist></div>
+    <div class="hint ${D.error ? 'warn' : ''}" id="s_depthNote">${D.error ? esc(D.error) + '<button class="link" data-depthget style="margin-left:6px">打开下载页</button>' : '正在用：' + esc(D.use)}</div>`; })()}
     <div class="set-row"><div class="t"><b>视频 VAE 编码</b><span>读参考视频、参考图用的精度。fp16 更准，但要有 minimax_h3_video_vae_fp16 这个文件，也更占显存</span></div>
       <div class="ctl"><div class="seg" id="s_vaeE">${[['auto', '默认'], ['int8', 'int8'], ['fp16', 'fp16']].map(([v, n]) => `<button data-v="${v}" data-miss="${v !== 'auto' && r.vae && !r.vae[v] ? 1 : ''}" class="${(s.vae_enc || 'auto') === v ? 'on' : ''}">${n}${v !== 'auto' && r.vae && !r.vae[v] ? ' ✗' : ''}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>视频 VAE 解码</b><span>出片用的精度。int4 更省显存、画质略降，但 RTX 50 系显卡不支持（选了 tela 会启动失败）</span></div>
@@ -3507,11 +3769,15 @@ async function openSettings() {
     ${r.mcp ? `<div class="set-col"><b>AI 控制（MCP）</b><span>让 Claude、Cursor、Codex 这类支持 MCP 的 AI 直接控制这个软件：改生成参数、放素材、读分镜 md、提交生成、看进度、取成片，和界面上是同一份参数。点下面的按钮复制配置，加进 AI 客户端的 MCP 设置（Claude Desktop 是 claude_desktop_config.json，Cursor 是 .cursor/mcp.json）；Claude Code 复制命令到终端运行。用的时候软件要开着。</span>
       <div class="mcp-btns"><button class="gbtn" data-mcpcp="json">${ic('doc', 's')}复制 MCP 配置</button><button class="gbtn" data-mcpcp="cc">${ic('doc', 's')}复制 Claude Code 命令</button></div></div>` : ''}
     </div>
+    <div class="set-pane" data-pane="skills" ${ptab === 'skills' ? '' : 'hidden'}>
+    <div class="set-col"><b>配套 Skills</b><span>小肥猴写的 H3 创作 Skills，装进 Codex、Claude、WorkBuddy、豆包这些 AI 客户端以后，跟它说想做什么，它会写好分镜 md 和提示词，拿回这里生成。点一个选要装到哪个客户端；装好后重开那个客户端。</span></div>
+    <div class="sk-grid" id="skGrid"><div class="hint">正在查看本机的 AI 客户端…</div></div></div>
     <div class="set-foot"><span class="set-saved" id="s_state">改了就自动保存</span><span class="grow"></span>
       <button class="gbtn" id="s_out" title="在资源管理器里打开成片所在的文件夹">${ic('folder', 's')}打开输出文件夹</button></div>
-    <div class="hint">成片码率和 Spark 从下一条任务起生效（改 Spark 会让 tela 重新加载一次模型），其余在下次启动 tela 时生效。</div>`);
-  $$('.set-tabs button').forEach(b => b.onclick = () => { localStorage.setItem('h3tela_settab', b.dataset.stab); $$('.set-tabs button').forEach(x => x.classList.toggle('on', x === b)); $$('.set-pane').forEach(p => p.hidden = p.dataset.pane !== b.dataset.stab); });
+    <div class="hint">成片码率、Spectral、步数缓存、成片编码和 Spark 从下一条任务起生效（改 Spark 会让 tela 重新加载一次模型），其余在下次启动 tela 时生效。</div>`);
+  $$('.set-tabs button').forEach(b => b.onclick = () => { localStorage.setItem('h3tela_settab', b.dataset.stab); if (b.dataset.stab === 'skills') skSeen(); $$('.set-tabs button').forEach(x => x.classList.toggle('on', x === b)); $$('.set-pane').forEach(p => p.hidden = p.dataset.pane !== b.dataset.stab); });
   bindUpdate();
+  if ($('#skGrid')) loadSkills();
   const segPick = id => $(`#${id} .on`).dataset.v;
   // 改了就存，不用点保存。输入框停手半秒或离开输入框时存；模型目录变了要重新扫描模型
   let saveT = null, lastDir = s.models_dir, lastCache = s.cache_dir || '';
@@ -3520,7 +3786,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, crf: +segPick('s_crf'), window_blend: $('#s_wblend') ? segPick('s_wblend') : undefined, window_warmup_steps: $('#s_wws') ? Math.max(1, Math.min(50, Math.round(+$('#s_wws').value || 2))) : undefined, window_carry_damp: $('#s_wcd') ? Math.max(0, Math.min(0.5, Number.isFinite(+$('#s_wcd').value) ? +$('#s_wcd').value : 0.15)) : undefined, window_overlap: $('#s_wov') ? +segPick('s_wov') : undefined, text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), spark_reuse: $('#s_reuse') ? segPick('s_reuse') : undefined, spectral: $('#s_spec') ? segPick('s_spec') : undefined, step_cache: $('#s_lite') ? segPick('s_lite') : undefined, video_codec: $('#s_enc') ? segPick('s_enc') : undefined, crf: +segPick('s_crf'), window_blend: $('#s_wblend') ? segPick('s_wblend') : undefined, window_warmup_steps: $('#s_wws') ? Math.max(1, Math.min(50, Math.round(+$('#s_wws').value || 2))) : undefined, window_carry_damp: $('#s_wcd') ? Math.max(0, Math.min(0.5, Number.isFinite(+$('#s_wcd').value) ? +$('#s_wcd').value : 0.15)) : undefined, window_overlap: $('#s_wov') ? +segPick('s_wov') : undefined, text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on'), notify_sound: $('#s_sound') ? $('#s_sound').classList.contains('on') : undefined });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       renderInspector();
@@ -3562,7 +3828,7 @@ async function openSettings() {
   }, true));
   $('#s_vram').onchange = () => saveNow();
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
-  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wblend')) { const wb = segPick('s_wblend'); if ($('#s_wws_row')) $('#s_wws_row').style.display = wb === 'warmup' ? '' : 'none'; if ($('#s_wcd_row')) $('#s_wcd_row').style.display = (wb === 'warmup' || wb === 'pin') ? '' : 'none'; } saveNow(); });
+  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_reuse button, #s_spec button, #s_lite button, #s_enc button, #s_crf button, #s_wblend button, #s_wov button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); if ($('#s_wblend')) { const wb = segPick('s_wblend'); if ($('#s_wws_row')) $('#s_wws_row').style.display = wb === 'warmup' ? '' : 'none'; if ($('#s_wcd_row')) $('#s_wcd_row').style.display = (wb === 'warmup' || wb === 'pin') ? '' : 'none'; } saveNow(); });
   if ($('#s_wws')) { $('#s_wws').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wws').addEventListener('change', () => { const el = $('#s_wws'); el.value = Math.max(1, Math.min(50, Math.round(+el.value || 2))); saveNow(); }); }
   if ($('#s_wcd')) { $('#s_wcd').addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 400); }); $('#s_wcd').addEventListener('change', () => { const el = $('#s_wcd'), v = Number.isFinite(+el.value) ? Math.max(0, Math.min(0.5, +el.value)) : 0.15; el.value = v.toFixed(2); saveNow(); }); }
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
@@ -3572,6 +3838,11 @@ async function openSettings() {
   $('#s_cache').addEventListener('change', saveNow);       // 只在离开输入框或回车时存：边打字边存会建出半截的文件夹
   $('#s_cache').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
   $('#s_cclean').onclick = openCacheClean;
+  if ($('#s_depth')) $('#s_depth').addEventListener('change', async () => {
+    let x; try { x = await api('/api/settings', { depth_model: $('#s_depth').value.trim() }); } catch (e) { x = { ok: false, error: e.message }; }
+    await loadDepth(); const D = DEPTH || {}, el = $('#s_depthNote'), bad = !x.ok || D.error;
+    if (el) { el.className = 'hint' + (bad ? ' warn' : ''); el.innerHTML = !x.ok ? esc(x.error || '没存上') : D.error ? esc(D.error) + '<button class="link" data-depthget style="margin-left:6px">打开下载页</button>' : '正在用：' + esc(D.use || ''); }
+  });
   cacheSum();
 }
 
@@ -3625,11 +3896,11 @@ let _lvBgBusy = false;
 let _navMenuKind = '';
 
 const LV_MODES = [
-  { id: 'prep', label: '人物模糊预处理', tag: 'Face Blur · Pose', icon: 'spark' },
+  { id: 'prep', label: '人物预处理', tag: 'Face Blur · White · Pose', icon: 'spark' },
   { id: 'cuts', label: '视频切镜预处理', tag: 'Auto Scene Cut', icon: 'scissors' },
 ];
 const _lv = {
-  mode: 'prep',          // 'prep' 人物模糊预处理 | 'cuts' 视频切镜预处理
+  mode: 'prep',          // 'prep' 人物预处理 | 'cuts' 视频切镜预处理
   videos: [],
   curPath: '',
   stData: { models: {}, modes: {}, job: null, download: null },
@@ -3813,6 +4084,7 @@ async function init() {
   await loadResumes();
   switchTab(tab);
   updBoot();
+  setTimeout(skBoot, 3000);
   poll(); setInterval(poll, 1000);
   pollLvBg(); setInterval(pollLvBg, 2500);
   renderVer();
@@ -4511,6 +4783,7 @@ const PREP_MODES = [
   { id: 'face_blur_landmarks', name: '2 · 脸部模糊 + 眉眼/嘴唇关键点', desc: '类似 crush 示例：模糊面部/头发抹掉身份特征，保留紫色眉眼折线与眼嘴关键点。' },
   { id: 'seg_pose', name: '3 · 人像分割涂色 + 全身姿态骨架', desc: '类似 Full-Body 示例：红发/绿脸/蓝身语义色块 + 全身骨架、手部与嘴型关键点。' },
   { id: 'pose_only', name: '4 · 纯黑底全身姿态骨架', desc: '黑底彩色骨骼与面部/手部关键点，可直接配合 ControlNet 使用。' },
+  { id: 'face_white', name: '5 · 原片人脸白模（Depth-Anything-V2）', desc: '逐帧找脸并生成灰色深度图白模，抹掉原片身份长相同时保留表情、嘴型与头朝向（需 Depth-Anything-V2 Large）。' },
 ];
 function openRatioSrcPicker() {
   const s = S();
@@ -4558,10 +4831,12 @@ function openRatioSrcPicker() {
   });
 }
 
-// ================================================================== 长视频处理主页（双模式：人物模糊预处理 / 视频自动切镜，独立于 H3 任务中心）
+// ================================================================== 长视频处理主页（双模式：人物预处理 / 视频自动切镜，独立于 H3 任务中心）
 let _prepCfg = {
   mode: 'face_blur_landmarks', blur_level: '3', blur_hair: true, mask_alpha: 0.78,
-  draw_brow_line: true, draw_face_dots: true, draw_hands: true, device: 'auto', start: '', end: '', t_sec: 0,
+  draw_brow_line: true, draw_face_dots: true, draw_hands: true,
+  white_depth: 6, white_mask: 130, white_up: -10,
+  device: 'auto', start: '', end: '', t_sec: 0,
 };
 // _lv 状态对象已在顶栏导航段提前初始化
 
@@ -4619,7 +4894,7 @@ async function openLongvidPage() {
     _lv.mounted = true;
     root.innerHTML = `
       <div class="pv-head">
-        <h2 class="pv-title" id="lvHeadTitle">人物模糊预处理</h2>
+        <h2 class="pv-title" id="lvHeadTitle">人物预处理</h2>
         <span class="grow"></span>
       </div>
       <div class="pv-body">
@@ -4721,7 +4996,13 @@ function renderLvPrepPane() {
     </div>`;
     $('#prepPvBtn', pane).onclick = async () => {
       if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
-      if (!(_lv.stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      if (!(_lv.stData.modes || {})[_prepCfg.mode]) {
+        if (_prepCfg.mode === 'face_white') {
+          const de = (_lv.stData.depth && _lv.stData.depth.error) || '缺少 Depth-Anything-V2 Large 模型，请下载后放入 models\\depthanything 或在「设置 → 模型精度」指定路径';
+          return toast(de, 'err', 6000);
+        }
+        return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      }
       const pvBtn = $('#prepPvBtn', pane);
       pvBtn.disabled = true; pvBtn.innerHTML = '<i class="prep-spin"></i>预览生成中…';
       if (!_lv.stData.job || _lv.stData.job.state !== 'running') {
@@ -4730,7 +5011,7 @@ function renderLvPrepPane() {
       try {
         const r = await api('/api/preprocess/preview', { path: _lv.curPath, mode: _prepCfg.mode, opts: _prepCfg, t_sec: _prepCfg.t_sec });
         if (!r.ok) return toast(r.error || '预览失败', 'err');
-        const inf = r.info || {}, devTag = inf.provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU';
+        const inf = r.info || {}, devTag = inf.provider === 'DmlExecutionProvider' ? 'DirectML' : (inf.provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU');
         _lv.prepPreview = {
           orig_url: r.orig_url,
           proc_url: r.proc_url,
@@ -4749,7 +5030,13 @@ function renderLvPrepPane() {
     };
     $('#prepRunBtn', pane).onclick = async () => {
       if (!_lv.curPath) return toast('请先选择或上传一段视频', 'err');
-      if (!(_lv.stData.modes || {})[_prepCfg.mode]) return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      if (!(_lv.stData.modes || {})[_prepCfg.mode]) {
+        if (_prepCfg.mode === 'face_white') {
+          const de = (_lv.stData.depth && _lv.stData.depth.error) || '缺少 Depth-Anything-V2 Large 模型，请下载后放入 models\\depthanything 或在「设置 → 模型精度」指定路径';
+          return toast(de, 'err', 6000);
+        }
+        return toast('当前方案缺少所需模型，请先点击「一键下载缺失模型」', 'err');
+      }
       const runBtn = $('#prepRunBtn', pane);
       runBtn.disabled = true; $('#prepCanBtn', pane).classList.remove('hidden');
       $('#prepProg', pane).innerHTML = `<div class="prep-prog" style="margin-top:0;margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:12px"><b><i class="prep-spin"></i>正在启动视频预处理…</b><span>准备中</span></div><div class="prep-bar indet"><i></i></div></div>`;
@@ -4970,8 +5257,25 @@ function renderLvPrepOpts() {
     html += `<label class="prep-chk"><input type="checkbox" id="poHands" ${_prepCfg.draw_hands ? 'checked' : ''}>绘制手部骨架</label>
       <label class="prep-chk"><input type="checkbox" id="poDots" ${_prepCfg.draw_face_dots ? 'checked' : ''}>绘制面部/嘴唇点</label>`;
   }
+  if (m === 'face_white') {
+    const dSt = _lv.stData.depth || {};
+    html += `<div class="prep-opt"><label>白模强度</label><select id="poWDepth">
+      ${[6, 5, 4, 3, 2, 1].map(n => `<option value="${n}" ${+_prepCfg.white_depth === n ? 'selected' : ''}>${n === 6 ? '6 · 纯深度' : n + ' 档'}</option>`).join('')}
+    </select></div>
+    <div class="prep-opt"><label>遮罩尺寸</label><select id="poWMask">
+      ${[100, 130, 160, 200, 250].map(n => `<option value="${n}" ${+_prepCfg.white_mask === n ? 'selected' : ''}>${n}%</option>`).join('')}
+    </select></div>
+    <div class="prep-opt"><label>上下偏移</label><select id="poWUp">
+      ${[[20, '往上 20%'], [10, '往上 10%'], [0, '不动'], [-10, '往下 10%'], [-20, '往下 20%']].map(([v, t]) => `<option value="${v}" ${+_prepCfg.white_up === v ? 'selected' : ''}>${t}</option>`).join('')}
+    </select></div>`;
+    if (dSt.error) {
+      html += `<div class="hint warn" style="grid-column:1/-1">${esc(dSt.error)}<button class="link" data-depthget style="margin-left:6px">打开下载页</button></div>`;
+    } else if (dSt.use) {
+      html += `<div class="hint" style="grid-column:1/-1">深度模型已就绪：${esc(dSt.use)}（路径可在「设置 → 模型精度」修改）</div>`;
+    }
+  }
   html += `<div class="prep-opt"><label>运行设备</label><select id="poDev">
-      <option value="auto" ${_prepCfg.device !== 'cpu' ? 'selected' : ''}>CUDA GPU 优先（自动回退 CPU）</option>
+      <option value="auto" ${_prepCfg.device !== 'cpu' ? 'selected' : ''}>DirectML GPU 优先（自动回退 CPU）</option>
       <option value="cpu" ${_prepCfg.device === 'cpu' ? 'selected' : ''}>仅 CPU（零显存）</option>
     </select></div>
     <div class="prep-opt"><label>预览时间点 <span class="num">${(+_prepCfg.t_sec || 0).toFixed(1)}s</span></label>
@@ -4983,6 +5287,9 @@ function renderLvPrepOpts() {
   paint($('#poAlpha', box)); paint($('#poTime', box));
   const bind = (id, fn) => { const n = $(id, box); if (n) n.onchange = n.oninput = () => { paint(n); fn(n); }; };
   bind('#poBlur', n => { _prepCfg.blur_level = n.value; });
+  bind('#poWDepth', n => { _prepCfg.white_depth = +n.value; });
+  bind('#poWMask', n => { _prepCfg.white_mask = +n.value; });
+  bind('#poWUp', n => { _prepCfg.white_up = +n.value; });
   bind('#poDev', n => { _prepCfg.device = n.value; });
   bind('#poHair', n => { _prepCfg.blur_hair = n.checked; });
   bind('#poBrow', n => { _prepCfg.draw_brow_line = n.checked; });
@@ -5012,7 +5319,7 @@ function renderLvPrepJob() {
   if (j.state === 'done' && j.asset && j.id !== _lv.lastPrepDoneId) {
     _lv.lastPrepDoneId = j.id;
     lvLoadSources(_lv.curPath);
-    const stProv = (j.stats && j.stats.provider) ? (j.stats.provider === 'CUDAExecutionProvider' ? ' · CUDA GPU' : ' · CPU') : '';
+    const stProv = (j.stats && j.stats.provider) ? (j.stats.provider === 'DmlExecutionProvider' ? ' · DirectML GPU' : (j.stats.provider === 'CUDAExecutionProvider' ? ' · CUDA GPU' : ' · CPU')) : '';
     _lv.prepOutAsset = { asset: j.asset, provider: stProv };
     _lv.prepView = 'video';
     renderLvPrepCompare();
@@ -6185,6 +6492,7 @@ async function openImgEditor(slotKey, idx, initialMode = 'mask') {
         uploaded._origAsset = { path: origItem.path, name: origItem.name, kind: 'image', meta: origItem.meta, poster: origItem.poster || null, origin: origItem.origin || 'upload' };
         uploaded._expandState = { padL, padT, padR, padB };
         if (curItem.promptOnly) uploaded.promptOnly = true;
+        if (curItem.pin !== undefined && curItem.pin !== '' && curItem.pin !== null) uploaded.pin = curItem.pin;
         s.assets[slotKey][idx] = uploaded;
 
         if (withInpaint) {

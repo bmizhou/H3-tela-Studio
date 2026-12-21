@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""视频预处理工作台（numpy + onnxruntime + ffmpeg，支持 CUDA GPU 加速与 CPU 回退）。
+"""视频预处理工作台（numpy + onnxruntime + ffmpeg，支持 DirectML GPU 加速与 CPU 回退）。
 
-支持 4 种预处理方案：
+支持 5 种预处理方案：
 1. face_blur           ：仅脸部模糊（复用 YuNet）
 2. face_blur_landmarks ：脸部/头发模糊 + 眉眼折线与嘴唇关键点（类似 crush 预处理）
-3. seg_pose            ：人像分割涂色（红发/绿脸/蓝身）+ 全身姿态骨架 + 面部关键点
-4. pose_only           ：纯黑底全身姿态骨架 + 面部关键点（可直接配 ControlNet 使用）
+3. face_white          ：原片人脸白模（YuNet + Depth-Anything-V2 深度浮雕）
+4. seg_pose            ：人像分割涂色（红发/绿脸/蓝身）+ 全身姿态骨架 + 面部关键点
+5. pose_only           ：纯黑底全身姿态骨架 + 面部关键点（可直接配 ControlNet 使用）
 """
 import gc
+import json
 import math
 import os
 import subprocess
@@ -29,7 +31,7 @@ MODELS = {
         "name": "YuNet 人脸检测",
         "path": ASSETS / "face" / "face_detection_yunet_2023mar.onnx",
         "size_mb": 0.2,
-        "required_for": ["face_blur", "face_blur_landmarks"],
+        "required_for": ["face_blur", "face_blur_landmarks", "face_white"],
         "urls": [
             "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
             "https://hf-mirror.com/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
@@ -58,7 +60,7 @@ MODELS = {
     },
 }
 
-MODES = ("face_blur", "face_blur_landmarks", "seg_pose", "pose_only")
+MODES = ("face_blur", "face_blur_landmarks", "face_white", "seg_pose", "pose_only")
 
 # COCO-17 躯干连接与配色 (R, G, B)
 BODY_EDGES = [
@@ -81,81 +83,21 @@ HAND_EDGES = [
 ]
 
 _SESSIONS = {}
-_CUDA_DLL_DIRS_ADDED = set()
-_CUDA_DLL_HANDLES = []
-_ORT_PRELOADED = False
 
 
 def _libs():
     return face_blur._libs()
 
 
-def _setup_cuda_dll_dirs(extra_dirs=None):
-    """在 Windows 下注册 CUDA / cuDNN DLL 搜索目录，便于 onnxruntime-gpu 加载。"""
-    if os.name != "nt":
-        return
-    cands = []
-    for d in (extra_dirs or []):
-        if d:
-            cands.append(Path(d))
-    cuda_path = os.environ.get("CUDA_PATH")
-    if cuda_path:
-        cp = Path(cuda_path)
-        cands.extend([cp / "bin" / "x64", cp / "bin"])
-    for root in (Path(r"E:\CUDA"), Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")):
-        if root.is_dir():
-            cands.extend([root / "bin" / "x64", root / "bin"])
-            for sub in sorted(root.glob("v13.*"), reverse=True) + sorted(root.glob("v12.*"), reverse=True):
-                cands.extend([sub / "bin" / "x64", sub / "bin"])
-    py_dir = Path(sys.executable).resolve().parent
-    cands.extend([
-        py_dir / "Lib" / "site-packages" / "nvidia" / "cu13" / "bin" / "x86_64",
-        py_dir / "Lib" / "site-packages" / "nvidia" / "cu13" / "bin",
-        py_dir / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
-        py_dir,
-        py_dir / "Library" / "bin",
-    ])
-
-    cur_path = os.environ.get("PATH", "")
-    path_parts = [p for p in cur_path.split(os.pathsep) if p]
-    for d in cands:
-        try:
-            if not d.is_dir():
-                continue
-            key = os.path.normcase(str(d.resolve()))
-            if key in _CUDA_DLL_DIRS_ADDED:
-                continue
-            _CUDA_DLL_DIRS_ADDED.add(key)
-            if hasattr(os, "add_dll_directory"):
-                _CUDA_DLL_HANDLES.append(os.add_dll_directory(str(d)))
-            s = str(d)
-            if s not in path_parts:
-                path_parts.insert(0, s)
-        except OSError:
-            pass
-    os.environ["PATH"] = os.pathsep.join(path_parts)
-
-
-def _preload_ort_cuda_dlls(ort):
-    """预加载 site-packages/nvidia 下随包附带的 CUDA 13 与 cuDNN 9 DLL。"""
-    global _ORT_PRELOADED
-    if _ORT_PRELOADED:
-        return
-    _ORT_PRELOADED = True
-    if hasattr(ort, "preload_dlls"):
-        try:
-            ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
-        except Exception:
-            pass
-
-
 def device_info(extra_dirs=None):
-    """返回当前 onnxruntime 版本及 CUDA Provider 可用性（不加载 CUDA DLL，避免主进程占用显存）。"""
-    _setup_cuda_dll_dirs(extra_dirs)
+    """返回当前 onnxruntime 版本及 DirectML GPU Provider 可用性。"""
     _, ort = _libs()
     providers = list(ort.get_available_providers())
+    dml = "DmlExecutionProvider" in providers
     return {
-        "cuda_available": "CUDAExecutionProvider" in providers,
+        "dml_available": dml,
+        "gpu_available": dml,
+        "cuda_available": dml,
         "providers": providers,
         "ort_version": getattr(ort, "__version__", ""),
     }
@@ -164,15 +106,20 @@ def device_info(extra_dirs=None):
 def release_sessions():
     """释放缓存的 ONNX 推理会话，回收显存与内存。"""
     _SESSIONS.clear()
+    try:
+        import face_white
+        face_white.release()
+    except Exception:
+        pass
     gc.collect()
 
 
 def _get_session(key, device="auto", device_id=0, extra_dirs=None):
-    """获取或创建指定模型与设备的 ONNX 推理会话，返回 (sess, actual_provider)。"""
+    """获取或创建指定模型与设备的 ONNX 推理会话（优先 DirectML GPU，失败自动回退 CPU），返回 (sess, actual_provider)。"""
     dev_id = int(device_id or 0)
     dev_mode = str(device or "auto").lower()
-    want_cuda = (dev_mode != "cpu") and device_info(extra_dirs)["cuda_available"]
-    cache_key = (key, want_cuda, dev_id)
+    want_dml = (dev_mode != "cpu") and device_info(extra_dirs)["dml_available"]
+    cache_key = (key, want_dml, dev_id)
     if cache_key in _SESSIONS:
         return _SESSIONS[cache_key]
 
@@ -183,24 +130,21 @@ def _get_session(key, device="auto", device_id=0, extra_dirs=None):
     p = info["path"]
     if not p.is_file():
         raise RuntimeError(f"缺少预处理模型 {info['name']}（{p.name}），请先点击「一键下载模型」")
-    opt = ort.SessionOptions()
-    opt.log_severity_level = 3
     model_bytes = p.read_bytes()
 
     sess = None
     actual = "CPUExecutionProvider"
-    if want_cuda:
-        _preload_ort_cuda_dlls(ort)
+    if want_dml:
         try:
-            cuda_opts = {
-                "device_id": dev_id,
-                "arena_extend_strategy": "kSameAsRequested",
-                "cudnn_conv_algo_search": "HEURISTIC",
-            }
+            opt = ort.SessionOptions()
+            opt.log_severity_level = 3
+            opt.enable_mem_pattern = False
+            opt.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            dml_opts = {"performance_preference": "high_performance", "device_filter": "gpu"}
             sess = ort.InferenceSession(
                 model_bytes,
                 sess_options=opt,
-                providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+                providers=[("DmlExecutionProvider", dml_opts), "CPUExecutionProvider"],
             )
             provs = sess.get_providers() if hasattr(sess, "get_providers") else []
             actual = provs[0] if provs else "CPUExecutionProvider"
@@ -208,6 +152,8 @@ def _get_session(key, device="auto", device_id=0, extra_dirs=None):
             sess = None
 
     if sess is None:
+        opt = ort.SessionOptions()
+        opt.log_severity_level = 3
         sess = ort.InferenceSession(model_bytes, sess_options=opt, providers=["CPUExecutionProvider"])
         actual = "CPUExecutionProvider"
         cache_key = (key, False, dev_id)
@@ -217,14 +163,14 @@ def _get_session(key, device="auto", device_id=0, extra_dirs=None):
 
 
 def _run_with_fallback(key, feed_fn, device="auto", device_id=0, extra_dirs=None):
-    """执行 ONNX 推理；若 CUDA 运行期失败，则淘汰会话并自动回退到 CPU 重试。"""
+    """执行 ONNX 推理；若 DirectML 运行期失败，则淘汰会话并自动回退到 CPU 重试。"""
     dev_id = int(device_id or 0)
     sess, prov = _get_session(key, device=device, device_id=dev_id, extra_dirs=extra_dirs)
     in_name = sess.get_inputs()[0].name
     try:
         return sess.run(None, {in_name: feed_fn()}), prov
     except Exception:
-        if prov != "CUDAExecutionProvider":
+        if prov != "DmlExecutionProvider":
             raise
         _SESSIONS.pop((key, True, dev_id), None)
         sess_cpu, prov_cpu = _get_session(key, device="cpu", device_id=dev_id, extra_dirs=extra_dirs)
@@ -232,8 +178,8 @@ def _run_with_fallback(key, feed_fn, device="auto", device_id=0, extra_dirs=None
         return sess_cpu.run(None, {in_cpu: feed_fn()}), prov_cpu
 
 
-def model_status():
-    """返回各预处理模型就绪情况，以及 4 种模式是否可用。"""
+def model_status(models_dir=None, depth_model=""):
+    """返回各预处理模型就绪情况，以及 5 种模式是否可用。"""
     items = {}
     for k, m in MODELS.items():
         p = m["path"]
@@ -246,13 +192,29 @@ def model_status():
             "size_mb": round(p.stat().st_size / (1024 * 1024), 1) if ok else m["size_mb"],
             "can_download": bool(m["urls"]),
         }
+    depth_st = {"exists": False, "graph_ok": False, "use": "", "error": "", "link": "", "hint": ""}
+    try:
+        import face_white as fw
+        graph_ok = fw.GRAPH.is_file() and fw.GRAPH_INFO.is_file()
+        use_model, derr = fw.pick_model(depth_model, models_dir)
+        depth_st = {
+            "exists": bool(use_model and graph_ok),
+            "graph_ok": graph_ok,
+            "use": use_model or "",
+            "error": ("" if graph_ok else f"缺少深度网络结构文件：{fw.GRAPH.name}（请从上游 v2.1 压缩包复制 assets/depth/）") or derr,
+            "link": fw.DOWNLOAD,
+            "hint": fw.FILE_HINT,
+        }
+    except Exception as e:
+        depth_st["error"] = str(e)
     modes = {
         "face_blur": items["yunet"]["exists"],
         "face_blur_landmarks": items["dwpose"]["exists"] and (items["seg"]["exists"] or items["yunet"]["exists"]),
+        "face_white": bool(items["yunet"]["exists"] and depth_st["exists"]),
         "seg_pose": items["seg"]["exists"] and items["dwpose"]["exists"],
         "pose_only": items["dwpose"]["exists"],
     }
-    return {"models": items, "modes": modes}
+    return {"models": items, "modes": modes, "depth": depth_st}
 
 
 def download_model(key, progress_cb=None):
@@ -592,17 +554,77 @@ def _render_frame(rgb, mode, opts, prev_bbox=None, yunet_box=None):
             info["person"] = True
         return out, prev_bbox, info
 
+    if mode == "face_white":
+        import face_white as fw
+        depth_path = str((opts or {}).get("depth_model") or "").strip()
+        if not depth_path or not Path(depth_path).is_file():
+            raise RuntimeError(f"人脸白模需要 Depth-Anything-V2 Large 深度模型（{fw.FILE_HINT}），请先在 设置 → 模型 中选择")
+        if not fw.GRAPH.is_file() or not fw.GRAPH_INFO.is_file():
+            raise RuntimeError(f"缺少深度网络结构文件：{fw.GRAPH.name}（请从上游 v2.1 压缩包复制 assets/depth/）")
+        w_depth = max(1, min(6, int((opts or {}).get("white_depth", fw.DEPTH_DEFAULT))))
+        w_mask = max(fw.MASK_MIN, min(fw.MASK_MAX, int((opts or {}).get("white_mask", fw.MASK_DEFAULT))))
+        w_up = max(fw.UP_MIN, min(fw.UP_MAX, int((opts or {}).get("white_up", fw.UP_DEFAULT))))
+        cfg = {"depth": w_depth, "mask": w_mask, "up": w_up}
+        box = yunet_box
+        if box is None:
+            scale = min(face_blur.SIDE / w, face_blur.SIDE / h)
+            sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+            px, py = (face_blur.SIDE - sw) // 2, (face_blur.SIDE - sh) // 2
+            canvas = np.zeros((face_blur.SIDE, face_blur.SIDE, 3), np.uint8)
+            canvas[py:py + sh, px:px + sw] = _resize_bilinear(rgb[:, :, ::-1], sh, sw).astype(np.uint8)
+            found = face_blur._detect(canvas)
+            if found:
+                x1, y1, x2, y2, _ = found[0]
+                box = ((x1 - px) / scale, (y1 - py) / scale, (x2 - px) / scale, (y2 - py) / scale)
+        if box is not None:
+            geo = fw.geometry(box, cfg, h, w)
+            if geo is not None:
+                left, top, right, bottom, weight = geo
+                sq = fw._square(geo, h, w)
+                sx, sy, side = sq
+                crop = fw._crop(np, rgb, *sq)
+                sess = fw._session(depth_path, "cpu" if dev == "cpu" else "auto")
+                size = int(json.loads(fw.GRAPH_INFO.read_text(encoding="utf-8"))["input"][-1])
+                try:
+                    d_raw = fw._infer(np, sess, crop, size)
+                except Exception:
+                    if sess._h3_device != "gpu":
+                        raise
+                    fw.release()
+                    sess = fw._session(depth_path, "cpu")
+                    d_raw = fw._infer(np, sess, crop, size)
+                lo = float(np.percentile(d_raw, 2))
+                hi = float(np.percentile(d_raw, 98))
+                span = max(hi - lo, 1e-6)
+                d = fw._resize(d_raw, side, side)
+                d = face_blur._gaussian(d[..., None], max(2.0, side / 120.0))[..., 0]
+                d = d[top - sy:bottom - sy, left - sx:right - sx]
+                shade = np.repeat((np.clip((d - lo) / span, 0, 1) * 255.0)[..., None], 3, axis=2)
+                region = out[top:bottom, left:right].astype(np.float32)
+                blend = cfg["depth"] / 6.0
+                mix = shade
+                if blend < 1.0:
+                    lv = face_blur.auto_level(box, h)
+                    div = face_blur.level_divisor(lv) or face_blur.LEVEL_DIVISORS[3]
+                    soft = face_blur._gaussian(region, max(1.5, (right - left) / div))
+                    mix = soft * (1.0 - blend) + shade * blend
+                out[top:bottom, left:right] = np.clip(region * (1.0 - weight) + mix * weight + 0.5, 0, 255).astype(np.uint8)
+                info["provider"] = "DmlExecutionProvider" if sess._h3_device == "gpu" else "CPUExecutionProvider"
+                info["face"] = True
+                info["person"] = True
+        return out, prev_bbox, info
+
     cls_256, probs_256, cur_bbox = (None, None, None)
     used_prov = "CPUExecutionProvider"
     if mode in ("face_blur_landmarks", "seg_pose"):
         if mode == "seg_pose" or MODELS["seg"]["path"].is_file():
             cls_256, probs_256, cur_bbox, seg_prov = _run_seg(rgb, device=dev, device_id=dev_id, extra_dirs=extra_dirs)
-            if seg_prov == "CUDAExecutionProvider":
+            if seg_prov == "DmlExecutionProvider":
                 used_prov = seg_prov
     bbox = _smooth_bbox(prev_bbox, cur_bbox)
 
     pts, scores, pose_prov = _run_dwpose(rgb, bbox=bbox, device=dev, device_id=dev_id, extra_dirs=extra_dirs)
-    if pose_prov == "CUDAExecutionProvider":
+    if pose_prov == "DmlExecutionProvider":
         used_prov = pose_prov
     info["provider"] = used_prov
     info["person"] = bool(np.any(scores[:17] > float(opts.get("kp_thresh", 0.25))))
@@ -738,6 +760,59 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
             "avg_ms": round(elapsed_fb * 1000.0 / frames_fb, 1) if frames_fb > 0 else 0.0,
         }
 
+    # 原片人脸白模：走两遍平滑 + 全段统一灰度范围的 face_white.white_video
+    if mode == "face_white":
+        import face_white as fw
+        depth_path = str(opts.get("depth_model") or "").strip()
+        if not depth_path or not Path(depth_path).is_file():
+            raise RuntimeError(f"人脸白模需要 Depth-Anything-V2 Large 深度模型（{fw.FILE_HINT}），请先在 设置 → 模型 中选择")
+        w_depth = max(1, min(6, int(opts.get("white_depth", fw.DEPTH_DEFAULT))))
+        w_mask = max(fw.MASK_MIN, min(fw.MASK_MAX, int(opts.get("white_mask", fw.MASK_DEFAULT))))
+        w_up = max(fw.UP_MIN, min(fw.UP_MAX, int(opts.get("white_up", fw.UP_DEFAULT))))
+        setting = f"white:{w_depth}:{w_mask}:{w_up}"
+        dev = str(opts.get("device") or "auto").lower()
+        work_src = str(src)
+        work_meta = dict(meta)
+        tmp_trim = None
+        t0_fw = time.time()
+        try:
+            if (start not in (None, "") and float(start) > 0) or (end not in (None, "") and float(end) > 0):
+                t_args = []
+                if start not in (None, "") and float(start) > 0:
+                    t_args += ["-ss", f"{float(start):.3f}"]
+                if end not in (None, "") and float(end) > 0:
+                    s0 = float(start or 0.0)
+                    if float(end) > s0:
+                        t_args += ["-t", f"{float(end) - s0:.3f}"]
+                tmp_trim = Path(out).with_name(f"{Path(out).stem}_trim.mp4")
+                r = subprocess.run(["ffmpeg", "-y", "-v", "error"] + t_args + ["-i", str(src), "-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "copy", str(tmp_trim)], capture_output=True, creationflags=NOWIN)
+                if r.returncode != 0 or not tmp_trim.is_file():
+                    raise RuntimeError("截取白模片段失败：" + r.stderr.decode("utf-8", "replace")[-200:])
+                work_src = str(tmp_trim)
+            est_n = max(1, int(round(float(work_meta.get("duration") or 0) * float(work_meta.get("fps") or 24))))
+            res, st = fw.white_video(
+                work_src, out, setting, work_meta, depth_path,
+                log=(lambda msg: progress_cb(0, est_n, msg)) if progress_cb else None,
+                cancel=cancel_check,
+                device="cpu" if dev == "cpu" else "auto",
+            )
+        finally:
+            fw.release()
+            if tmp_trim:
+                tmp_trim.unlink(missing_ok=True)
+        if res == work_src:
+            raise RuntimeError("视频里没有检测到人脸，未生成白模文件")
+        elapsed_fw = time.time() - t0_fw
+        frames_fw = st.get("frames", 0)
+        return {
+            "out": str(out),
+            "frames": frames_fw,
+            "found": st.get("found", 0),
+            "elapsed": round(elapsed_fw, 1),
+            "avg_ms": round(elapsed_fw * 1000.0 / frames_fw, 1) if frames_fw > 0 else 0.0,
+            "provider": "DmlExecutionProvider" if st.get("device") == "gpu" else "CPUExecutionProvider",
+        }
+
     np, _ = _libs()
     w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
     fps = float(meta.get("fps") or 24) or 24.0
@@ -794,7 +869,7 @@ def process_video(src, out, mode, opts, meta, progress_cb=None, cancel_check=Non
                 now = time.time()
                 avg_s = (now - t_after_first) / (idx - 1) if (idx > 1 and t_after_first is not None) else (now - t0)
                 avg_ms = avg_s * 1000.0
-                dev_tag = "CUDA" if last_prov == "CUDAExecutionProvider" else "CPU"
+                dev_tag = "DirectML" if last_prov == "DmlExecutionProvider" else "CPU"
                 msg = (f"已处理 {idx}/{est_total} 帧" if est_total else f"已处理 {idx} 帧") + f" · {dev_tag} · 平均 {avg_ms:.0f} ms/帧"
                 if est_total and idx < est_total:
                     msg += f" · 预计剩余 {_fmt_eta(avg_s * (est_total - idx))}"

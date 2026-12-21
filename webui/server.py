@@ -72,6 +72,10 @@ DEFAULT_SETTINGS = {
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
+    "spectral": "off",    # 0.5.23 起：Spectral 由粗到细提速，off / on / speed；不兼容的任务自动不用
+    "step_cache": "off",  # 0.5.24 起：LiteCa 步数缓存，off / liteca；只对 10 步以上的 euler 类采样起作用
+    "video_codec": "libx264",  # 0.5.24 起：成片编码 libx264（CPU）或 nvenc（显卡，失败自动退回 CPU）
+    "depth_model": "",    # 人脸白模用的 Depth-Anything-V2 Large 文件；留空 = 在模型目录里找
     "window_blend": "warmup",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint，默认)
     "window_warmup_steps": 2,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
     "window_carry_damp": 0.15,  # carry 高频抑制（0 关闭，0~0.5，推荐 0.15）：对跨窗接力参考帧做轻度空间平滑，抑制长视频多窗接力的高频噪点累积与过锐化劣化
@@ -112,6 +116,137 @@ def save_json(path, obj):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 便携相对路径（inputs / outputs / cache）
+# 落盘到 data/*.json 时把位于 ROOT 下的 inputs/outputs/cache 绝对路径转成相对路径（POSIX 斜杠），
+# 启动加载时再按当前 ROOT 还原为绝对路径；整个工程挪到任意盘符/目录都能无缝打开。
+_ROOT_RESOLVED = ROOT.resolve()
+_PORTABLE_DIRS = ("inputs", "outputs", "cache")
+_SKIP_PATH_KEYS = frozenset({"prompt", "prompt_sent", "error", "error_raw", "log", "name", "title"})
+_REL_PATH_RE = re.compile(r"^(inputs|outputs|cache)[/\\](.+)$", re.IGNORECASE)
+_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\]|/)")
+_MOVED_ABS_RE = re.compile(
+    r"^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+[/\\]|/).*[/\\](inputs|outputs|cache)[/\\](.+)$",
+    re.IGNORECASE,
+)
+_OPT_PATH_PREFIXES = ("window-checkpoint=",)
+
+
+def _split_path_affix(s: str):
+    prefix, suffix = "", ""
+    for pre in _OPT_PATH_PREFIXES:
+        if s.startswith(pre):
+            prefix, s = pre, s[len(pre):]
+            break
+    if s.endswith(":prompt"):
+        s, suffix = s[:-7], ":prompt"
+    return prefix, s, suffix
+
+
+def _safe_rel_target(sub: str, rest: str):
+    rest_clean = rest.replace("\\", "/").lstrip("/")
+    if not rest_clean or ".." in Path(rest_clean).parts:
+        return None
+    base = (_ROOT_RESOLVED / sub.lower()).resolve()
+    cand = (base / rest_clean).resolve()
+    if base == cand or base in cand.parents:
+        return cand
+    return None
+
+
+def to_rel_path(s: str) -> str:
+    if not isinstance(s, str) or not s or len(s) > 1024 or "\n" in s or "\r" in s:
+        return s
+    prefix, val, suffix = _split_path_affix(s)
+    m = _REL_PATH_RE.match(val)
+    if m:
+        sub, rest = m.group(1).lower(), m.group(2).replace("\\", "/").lstrip("/")
+        if rest and ".." not in Path(rest).parts:
+            return f"{prefix}{sub}/{rest}{suffix}"
+        return s
+    if not _ABS_PATH_RE.match(val):
+        return s
+    try:
+        rel = Path(val).resolve().relative_to(_ROOT_RESOLVED)
+        if rel.parts and rel.parts[0].lower() in _PORTABLE_DIRS:
+            return f"{prefix}{rel.as_posix()}{suffix}"
+    except Exception:
+        pass
+    m2 = _MOVED_ABS_RE.match(val)
+    if m2:
+        cand = _safe_rel_target(m2.group(1), m2.group(2))
+        if cand is not None and (cand.exists() or re.search(r"[/\\]webui[/\\](inputs|outputs|cache)[/\\]", val, re.IGNORECASE)):
+            rel = cand.relative_to(_ROOT_RESOLVED)
+            return f"{prefix}{rel.as_posix()}{suffix}"
+    return s
+
+
+def from_rel_path(s: str) -> str:
+    if not isinstance(s, str) or not s or len(s) > 1024 or "\n" in s or "\r" in s:
+        return s
+    prefix, val, suffix = _split_path_affix(s)
+    m = _REL_PATH_RE.match(val)
+    if m:
+        cand = _safe_rel_target(m.group(1), m.group(2))
+        if cand is not None:
+            return f"{prefix}{cand}{suffix}"
+        return s
+    if _ABS_PATH_RE.match(val):
+        m2 = _MOVED_ABS_RE.match(val)
+        if m2:
+            try:
+                p = Path(val)
+                in_root = False
+                try:
+                    p.resolve().relative_to(_ROOT_RESOLVED)
+                    in_root = True
+                except Exception:
+                    pass
+                if not in_root:
+                    cand = _safe_rel_target(m2.group(1), m2.group(2))
+                    if cand is not None and (cand.exists() or (not p.exists() and re.search(r"[/\\]webui[/\\](inputs|outputs|cache)[/\\]", val, re.IGNORECASE))):
+                        return f"{prefix}{cand}{suffix}"
+            except Exception:
+                pass
+    return s
+
+
+def _walk_paths(obj, fn):
+    if isinstance(obj, str):
+        return fn(obj)
+    if isinstance(obj, list):
+        return [_walk_paths(x, fn) for x in obj]
+    if isinstance(obj, dict):
+        return {k: (v if k in _SKIP_PATH_KEYS else _walk_paths(v, fn)) for k, v in obj.items()}
+    return obj
+
+
+def relativize_paths(obj):
+    return _walk_paths(obj, to_rel_path)
+
+
+def absolutize_paths(obj):
+    return _walk_paths(obj, from_rel_path)
+
+
+def save_portable_json(path, obj):
+    save_json(path, relativize_paths(obj))
+
+
+def load_portable_json(path, default):
+    raw = load_json(path, None)
+    if raw is None:
+        return copy.deepcopy(default)
+    expanded = absolutize_paths(raw)
+    # 旧版 JSON 里还留着绝对路径时，启动时自动迁移成相对路径落盘
+    try:
+        rel = relativize_paths(expanded)
+        if rel != raw and path.is_file():
+            save_json(path, rel)
+    except Exception:
+        pass
+    return expanded
 
 
 SETTINGS = {**DEFAULT_SETTINGS, **load_json(SETTINGS_FILE, {})}
@@ -218,7 +353,8 @@ def text_encoders():
 # 模型去哪里下。只放确认过的地址
 MODEL_LINKS = [["小肥猴网盘（夸克）", "https://pan.quark.cn/s/73cc0f024eb7"],
                ["魔搭 ModelScope · Comfy-Org/MiniMax-H3", "https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3"],
-               ["Hugging Face · Comfy-Org/MiniMax-H3", "https://huggingface.co/Comfy-Org/MiniMax-H3"]]
+               ["Hugging Face · Comfy-Org/MiniMax-H3", "https://huggingface.co/Comfy-Org/MiniMax-H3"],
+               ["Hugging Face · Depth-Anything-V2-Large（人脸白模用）", "https://huggingface.co/depth-anything/Depth-Anything-V2-Large"]]
 VAE_NAMES = {"int8": "minimax_h3_video_vae_int8_convrot.safetensors", "fp16": "minimax_h3_video_vae_fp16.safetensors"}
 _VAE_CACHE = {}
 
@@ -687,6 +823,12 @@ def tela_caps():
             "lup": b"latent-upscaler" in blob, "ups": b"--upscaler" in blob, "cn": b"--controlnet" in blob,
             "dial": b"--dial" in blob, "refsz": b":match|:max" in blob, "res2s": b"res_2s" in blob,
             "audio_win": b"<start>-<end>" in blob, "reblock": b"spark-reblock-reuse" in blob,
+            # 0.5.21：视频续写、只配音、引导方式（--guidance / --slg）
+            "extend": b"extend: video has no frames" in blob, "dub": b"dub: --dub requires a video file" in blob,
+            "guide": b"guidance: --guidance stages" in blob,
+            # 0.5.23 / 0.5.24：Spectral 提速、LiteCa 步数缓存、显卡编码出片
+            "spectral": b"spectral: is incompatible with windowed mode" in blob, "liteca": b"liteca" in blob,
+            "nvenc": b"h264_nvenc" in blob,
             "cu13": (exe.parent / "cudart64_13.dll").exists(),
         }
     return _TELA_CAPS[key]
@@ -1137,23 +1279,23 @@ def recycle(path):
 # ---------------------------------------------------------------- 素材库
 
 IDX_LOCK = threading.Lock()
-INDEX = load_json(INDEX_FILE, {})
+INDEX = load_portable_json(INDEX_FILE, {})
 
 
 def save_index():
     with IDX_LOCK:
-        save_json(INDEX_FILE, INDEX)
+        save_portable_json(INDEX_FILE, INDEX)
 
 
 # 素材回收站：工作台自己的，在 inputs\_trash 里。清理素材 = 把文件挪进来，素材库不再显示；在回收站里再删才是真的删。
 TRASH = INPUTS / "_trash"
 TRASH_FILE = INDEX_FILE.with_name("trash.json")
-TRASH_IDX = load_json(TRASH_FILE, {})
+TRASH_IDX = load_portable_json(TRASH_FILE, {})
 
 
 def save_trash():
     with IDX_LOCK:
-        save_json(TRASH_FILE, TRASH_IDX)
+        save_portable_json(TRASH_FILE, TRASH_IDX)
 
 
 def register_input(p: Path, name, kind, origin="upload"):
@@ -1422,6 +1564,130 @@ def make_fix_job(src):
             "expand": False, "profile": src.get("profile") or {}, "form": src.get("form"), "created_at": time.time(),
             "inpaint": {"mode": "face", "canvas": out if still else "", "grow": 8, "feather": 12, "denoise": 0.65, "facefix": True},
             "fix_of": src.get("id"), "thumb": src.get("poster")}
+
+
+def _src_video(src, what):
+    out = str(src.get("out") or "")
+    if src.get("status") != "done" or not out or not Path(out).is_file():
+        raise RuntimeError(f"这条成片不在了，{what}不了")
+    if kind_of(out) != "video":
+        raise RuntimeError(f"图片不能{what}，要视频")
+    return out
+
+
+def _carry_sampling(req0, req):
+    """沿用原来那一条的采样设置（采样器、CFG、步数、sigma 表 / 偏移、反向提示词）。"""
+    for k in ("sampler", "cfg", "steps", "prompt_neg"):
+        if req0.get(k) not in (None, ""):
+            req[k] = req0[k]
+    opts = [o for o in req0.get("options") or [] if re.match(r"(knots|shift|guidance|slg)=", str(o))]
+    if opts:
+        req["options"] = opts
+    return req
+
+
+EXTEND_TAILS = (39, 90)          # 带声音接续时 tela 只认 39 + 51k 帧
+
+
+def make_extend_job(src, p):
+    """视频续写：截出成片的最后 N 帧交给 tela 当开头（--extend），接着往后生成；出片后把原片前面的部分接上，存成一整条。"""
+    caps = tela_caps()
+    if not caps.get("extend"):
+        raise RuntimeError("现在的 tela 内核不支持续写，要 0.5.21 以上")
+    out = _src_video(src, "续写")
+    meta = probe(out)
+    dur = float(meta.get("duration") or 0)
+    tail = int(p.get("tail") or 39)
+    if tail not in EXTEND_TAILS:
+        tail = 39
+    if dur * 24 < tail + 2:
+        raise RuntimeError(f"这条成片只有 {dur:.1f} 秒，比接续长度（{tail} 帧）还短")
+    try:
+        sec = max(1.0, min(20.0, float(p.get("sec") or 5)))
+    except (TypeError, ValueError):
+        sec = 5.0
+    n = tail + round(sec * 24)
+    frames = n + (5 - n % 17 + 17) % 17
+    req0 = src.get("request") or {}
+    prompt = str(p.get("prompt") or "").strip() or str(req0.get("prompt") or "").strip()
+    if not prompt:
+        raise RuntimeError("写一下接下来发生什么")
+    keep_audio = bool(p.get("audio", True)) and bool(meta.get("audio"))
+    req = {"prompt": prompt, "seed": int(p.get("seed")) if str(p.get("seed") or "").lstrip("-").isdigit() and int(p.get("seed")) >= 0 else -1,
+           "frames": frames, "audio": "generate" if str(p.get("sound") or "generate") != "none" else "none"}
+    pics = [b for b in (ref_base(r) for r in req0.get("refs") or []) if kind_of(b) == "image" and Path(b).is_file()]
+    if pics and p.get("pics", True):
+        req["refs"] = list(dict.fromkeys(pics))          # 原来的人物图照样当参考，人物不走样
+    _carry_sampling(req0, req)
+    form = dict(src.get("form") or {})
+    return {"id": uuid.uuid4().hex, "tab": src.get("tab") or "ref", "status": "queued", "request": req, "trim": None, "cut": None,
+            "expand": False, "profile": src.get("profile") or {}, "form": form or None, "created_at": time.time(),
+            "extend": {"src": out, "tail": tail, "audio": keep_audio and req["audio"] != "none", "dur": dur},
+            "extend_of": src.get("id"), "thumb": src.get("poster")}
+
+
+def make_dub_job(src, p):
+    """只配音：画面一帧不动（tela --dub 直接复制原视频码流），按提示词重新生成声音。"""
+    if not tela_caps().get("dub"):
+        raise RuntimeError("现在的 tela 内核不支持配音，要 0.5.21 以上")
+    out = _src_video(src, "配音")
+    meta = probe(out)
+    n = int(round(float(meta.get("duration") or 0) * float(meta.get("fps") or 24)))
+    if n < 5:
+        raise RuntimeError("视频太短，至少要 5 帧")
+    prompt = str(p.get("prompt") or "").strip()
+    if not prompt:
+        raise RuntimeError("写一下要什么声音（环境声、音效、说话内容…）")
+    w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    req = {"prompt": prompt, "seed": -1, "frames": ((n - 5) // 17) * 17 + 5, "audio": "generate",
+           "options": [f"dub={out}"]}
+    if w and h:
+        req["width"], req["height"] = max(32, round(w / 32) * 32), max(32, round(h / 32) * 32)
+    _carry_sampling(src.get("request") or {}, req)
+    req["options"] = [f"dub={out}"] + [o for o in req.get("options") or [] if not str(o).startswith("dub=")]
+    return {"id": uuid.uuid4().hex, "tab": src.get("tab") or "ref", "status": "queued", "request": req, "trim": None, "cut": None,
+            "expand": False, "profile": src.get("profile") or {}, "form": src.get("form"), "created_at": time.time(),
+            "dub_of": src.get("id"), "thumb": src.get("poster")}
+
+
+def extend_tail(src, tail, dur, jid):
+    """成片的最后 tail 帧（24 帧/秒，带声音），给 tela 当续写的开头。"""
+    out = CACHE / f"extend_{time.strftime('%Y%m%d_%H%M%S')}_{jid[:6]}.mp4"
+    start = max(0.0, dur - tail / 24.0 - 0.02)
+    r = run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(src), "-vf", "fps=24", "-frames:v", str(tail),
+             "-af", "apad", "-t", f"{tail / 24.0:.4f}", "-c:v", "libx264", "-crf", "12", "-preset", "fast", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "192k", str(out)], timeout=600)
+    if not out.exists():
+        raise RuntimeError("续写：截取成片结尾失败：" + r.stderr.decode("utf-8", "replace")[-200:])
+    return str(out)
+
+
+def extend_join(src, new, tail, dur, out):
+    """原片去掉最后 tail 帧 + 续写出来的整段（它的开头就是那 tail 帧）→ 一整条。尺寸按原片，没声音的一段补静音。"""
+    head = max(0.0, dur - tail / 24.0)
+    ms, mn = probe(src), probe(new)
+    w, h = int(ms.get("width") or 0), int(ms.get("height") or 0)
+    if not w or not h:
+        raise RuntimeError("续写：读不到原片尺寸")
+    a0 = "[0:a]" if ms.get("audio") else None
+    a1 = "[1:a]" if mn.get("audio") else None
+    fc = (f"[0:v]trim=duration={head:.4f},setpts=PTS-STARTPTS,fps=24,format=yuv420p,setsar=1[v0];"
+          f"[1:v]fps=24,scale={w}:{h}:flags=lanczos,format=yuv420p,setsar=1[v1];")
+    if a0 or a1:
+        fc += (f"{a0}atrim=duration={head:.4f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[a0];" if a0 else
+               f"anullsrc=r=48000:cl=stereo,atrim=duration={head:.4f}[a0];")
+        nd = float(mn.get("duration") or 0)
+        fc += (f"{a1}aresample=48000,aformat=channel_layouts=stereo[a1];" if a1 else f"anullsrc=r=48000:cl=stereo,atrim=duration={nd:.4f}[a1];")
+        fc += "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+        maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        fc += "[v0][v1]concat=n=2:v=1:a=0[v]"
+        maps = ["-map", "[v]"]
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-i", str(new), "-filter_complex", fc] + maps +
+            ["-c:v", "libx264", "-crf", str(out_crf()), "-preset", "medium", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)],
+            timeout=1800)
+    if not Path(out).exists() or Path(out).stat().st_size < 1024:
+        raise RuntimeError("续写：拼接原片和续写部分失败：" + r.stderr.decode("utf-8", "replace")[-300:])
 
 
 UPS_NAMES = {"relayvsr": "RelayVSR ×2", "relayvsr-x4": "RelayVSR ×4", "seedvr2": "SeedVR2 3B", "seedvr2-7b": "SeedVR2 7B",
@@ -2079,12 +2345,12 @@ TELA = TelaServe()
 # ---------------------------------------------------------------- 队列与历史
 
 HIST_LOCK = threading.Lock()
-HISTORY = load_json(HISTORY_FILE, [])
+HISTORY = load_portable_json(HISTORY_FILE, [])
 
 
 def save_history():
     with HIST_LOCK:
-        save_json(HISTORY_FILE, HISTORY)
+        save_portable_json(HISTORY_FILE, HISTORY)
 
 
 QUEUE = []
@@ -2233,7 +2499,18 @@ def trim_video(src, start, end, jid, need=None):
     return str(out)
 
 
-# ---------------------------------------------------------------- 原片脸部模糊
+# ---------------------------------------------------------------- 原片脸部模糊 & 人脸白模深度模型
+
+def depth_info():
+    """人脸白模的深度模型：找到的文件、要用的那个、缺什么。"""
+    import face_white
+    use, err = face_white.pick_model(SETTINGS.get("depth_model"), models_dir())
+    graph_ok = face_white.GRAPH.is_file() and face_white.GRAPH_INFO.is_file()
+    if not graph_ok:
+        err = f"缺少深度网络结构文件：{face_white.GRAPH.name}（请从上游 v2.1 压缩包复制 assets/depth/）"
+    return {"files": face_white.find_models(models_dir()), "use": use or "", "error": err, "chosen": SETTINGS.get("depth_model") or "",
+            "graph_ok": graph_ok, "link": face_white.DOWNLOAD, "hint": face_white.FILE_HINT}
+
 
 def blur_ref(video, setting, jid):
     """把截好的参考片段里的脸模糊掉。返回 (交给 tela 的文件, 统计)。没找到脸就原样返回。"""
@@ -2265,7 +2542,7 @@ RESUME_LOCK = threading.Lock()
 def _load_resumes_unlocked():
     try:
         if RESUME_FILE.is_file():
-            data = json.loads(RESUME_FILE.read_text(encoding="utf-8"))
+            data = load_portable_json(RESUME_FILE, [])
             if isinstance(data, list):
                 return [x for x in data if isinstance(x, dict) and x.get("id")]
     except Exception:
@@ -2275,9 +2552,7 @@ def _load_resumes_unlocked():
 
 def _save_resumes_unlocked(items):
     RESUME_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = RESUME_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, RESUME_FILE)
+    save_portable_json(RESUME_FILE, items)
 
 
 def upsert_resume(rec):
@@ -2538,6 +2813,8 @@ def _prepare_relay_segment(job, req):
         last_png = _extract_last_frame_png(prev["out"], job["id"])
         temps.append(last_png)
         req["first_frame"] = str(last_png)
+        if req.get("options"):
+            req["options"] = [o for o in req["options"] if not str(o).startswith("pins=")]
         log(f"长片接力 第 {idx + 1}/{total} 段：提取上一段尾帧作为首帧")
         return
     req.pop("first_frame", None)
@@ -3375,7 +3652,7 @@ def out_crf():
 
 def write_meta(out: Path, meta, cut=None):
     """把这次生成的全部参数写进成片：mp4 写在 comment 标签里，png 写在 iTXt 块里。需要裁尾巴时一并做。"""
-    text = json.dumps({META_KEY: meta}, ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps({META_KEY: relativize_paths(meta)}, ensure_ascii=False, separators=(",", ":"))
     if out.suffix.lower() == ".png":
         return png_text_write(out, text)
     tmp = out.with_name(out.stem + "_tmp" + out.suffix)
@@ -3406,7 +3683,7 @@ def read_meta(path: Path):
         meta = json.loads(text).get(META_KEY) if text else None
     except Exception:
         return None
-    return meta if isinstance(meta, dict) else None
+    return absolutize_paths(meta) if isinstance(meta, dict) else None
 
 
 def lora_key(lo):
@@ -3465,6 +3742,19 @@ def run_job(job):
             req["options"] = opts_now
     if job.get("extras"):
         req = apply_extras(job, req, inp)
+    ext_job = job.get("extend")
+    if ext_job:
+        job["stage"] = "截取视频"
+        log(f"续写：截取原片最后 {ext_job['tail']} 帧当开头")
+        tail_clip = extend_tail(ext_job["src"], int(ext_job["tail"]), float(ext_job["dur"]), job["id"])
+        req["options"] = list(req.get("options") or []) + [f"extend={ascii_path(Path(tail_clip))}:{int(ext_job['tail'])}" + ("" if ext_job.get("audio") else ":no-audio")]
+    if any(str(o).startswith("dub=") for o in req.get("options") or []):
+        src_v = next(str(o)[4:] for o in req["options"] if str(o).startswith("dub="))
+        if not Path(src_v).is_file():
+            raise RuntimeError("配音：原视频不在了")
+        job["stage"] = "截取视频"
+        req["options"] = [f"dub={ascii_path(Path(src_v))}" if str(o).startswith("dub=") else o for o in req["options"]]
+        log("只配音：画面不动，按提示词生成声音")
     _prepare_relay_segment(job, req)
     try:
         import video_preprocess
@@ -3523,6 +3813,10 @@ def run_job(job):
             if gwb:
                 req["window_blend"] = gwb
         opts_cd = [o for o in (req.get("options") or [])]
+        if any(str(o).startswith("keyframe-until=") for o in opts_cd):
+            opts_cd = [o for o in opts_cd if not str(o).startswith("keyframe-until=")]
+            req["options"] = opts_cd
+            log("开了长视频分窗口：tela 分窗口不支持 keyframe-until > 0，已自动改为全程锁定")
         if not any(str(o).startswith("window-carry-damp=") for o in opts_cd):
             wb_eff = str(req.get("window_blend") or "")
             if wb_eff == "pin" or wb_eff.startswith("warmup"):
@@ -3530,6 +3824,14 @@ def run_job(job):
                 if cd > 0:
                     opts_cd.append(f"window-carry-damp={cd:.2f}")
                     req["options"] = opts_cd
+    try:
+        cfg_now = float(req.get("cfg") or 1)
+    except Exception:
+        cfg_now = 1.0
+    if cfg_now <= 1.0 and any(re.match(r"(guidance|slg)=", str(o)) for o in req.get("options") or []):
+        req["options"] = [o for o in req["options"] if not re.match(r"(guidance|slg)=", str(o))]
+        log("引导方式 / SLG 要 CFG 大于 1 才起作用，这次 CFG 是 1，已经去掉")
+    speed_opts(job, req, windowed)
     caps = tela_caps()
     resume_id = None
     try:
@@ -3784,6 +4086,15 @@ def run_job(job):
         job["request_sent"] = req
         log("已发给 tela，开始生成…")
         res = _run_render(job, req, ext)
+        sp = [o for o in req.get("options") or [] if re.match(r"(spectral|step-cache)=", str(o))]
+        if not res.get("ok") and not job.get("cancel") and (sp or req.get("video_codec")) and \
+                re.search(r"spectral|step.cache|liteca|nvenc|video_codec|video_preset", str(res.get("error") or ""), re.I):
+            log(f"提速选项这次用不了（{str(res.get('error') or '')[:120]}），去掉 Spectral / 步数缓存 / 显卡编码再试一次")
+            req["options"] = [o for o in req.get("options") or [] if o not in sp]
+            req.pop("video_codec", None)
+            req.pop("video_preset", None)
+            job.pop("tela_video_id", None)
+            res = _run_render(job, req, ext)
         if ch and req.get("first_frame") and not res.get("ok") and not job.get("cancel"):
             log(f"带首帧生成失败（{res.get('error') or '未知错误'}），去掉首帧再试一次")
             req.pop("first_frame", None)
@@ -3809,6 +4120,18 @@ def run_job(job):
                 shutil.move(str(async_tmp), str(out))
     req["out"] = str(out)
     job["result"] = res
+    if ext_job and out.exists():
+        job["stage"] = "收尾"
+        part = out.with_name(out.stem + "_part" + out.suffix)
+        os.replace(out, part)
+        log("续写：把原片接在前面，拼成一整条…")
+        try:
+            extend_join(ext_job["src"], part, int(ext_job["tail"]), float(ext_job["dur"]), out)
+        finally:
+            if out.exists():
+                part.unlink(missing_ok=True)
+            else:
+                os.replace(part, out)
     if out.exists():
         job["stage"] = "收尾"
         meta = {"v": 1, "tab": job["tab"], "prompt": job["request"].get("prompt"), "prompt_sent": job.get("prompt_sent"),
@@ -4052,7 +4375,7 @@ def worker():
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "relay", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at", "fix_of", "repair", "stitch",
-                                       "inpaint", "refmods", "autofix", "extras", "ups_of")}
+                                       "inpaint", "refmods", "autofix", "extras", "ups_of", "extend_of", "dub_of")}
         rec["star"] = False
         with HIST_LOCK:
             HISTORY.insert(0, rec)
@@ -4112,6 +4435,48 @@ def job_brief(job):
     }
 
 
+SPECTRAL_SAMPLERS = ("lcm", "euler", "piflow", "res_multistep", "dpmpp_2m")
+LITECA_SAMPLERS = ("euler", "dpmpp_2m", "res_multistep", "piflow")
+
+
+def speed_opts(job, req, windowed):
+    """设置里的提速开关（0.5.23 起）：Spectral 由粗到细、LiteCa 步数缓存、显卡编码出片。
+    tela 对不兼容的组合会直接报错，所以这里先按 tela 文档把用不了的任务排除掉，并在日志里说一句。"""
+    caps = tela_caps()
+    opts = [o for o in req.get("options") or [] if not re.match(r"(spectral|step-cache)=", str(o))]
+    image = job.get("tab") == "img"
+    has = lambda *ks: any(re.match(r"(%s)=" % "|".join(ks), str(o)) for o in opts)
+    sampler = str(req.get("sampler") or "lcm").lower()
+    sp = str(SETTINGS.get("spectral") or "off")
+    if sp in ("on", "speed") and caps.get("spectral") and not image:
+        why = ("长视频分窗口" if windowed else
+               "续写" if has("extend") else "只配音" if has("dub") else
+               "引导方式 / SLG" if has("guidance", "slg") else
+               "局部重绘" if has("canvas", "mask", "facefix") or any(re.fullmatch(r"denoise=0?\.\d+", str(o)) for o in opts) else
+               "ControlNet" if has("controlnet") else "latent 二采" if has("latent-upscaler") else
+               "Viggle Remake" if "remake=on" in opts or any(re.fullmatch(r"keyframe-until=0*\.?0*[1-9].*", str(o)) for o in opts) else
+               f"{sampler} 采样器" if sampler not in SPECTRAL_SAMPLERS else "")
+        if why:
+            log(f"Spectral 提速：这次是{why}，tela 不支持一起用，这条不开")
+        else:
+            opts.append(f"spectral={sp}")
+            log(f"Spectral 提速：{'speed（参考图和参考视频也一起缩）' if sp == 'speed' else 'on'}")
+    if SETTINGS.get("step_cache") == "liteca" and caps.get("liteca") and not image:
+        steps = req_steps(req) or 0
+        why = ("长视频分窗口" if windowed else "ControlNet" if has("controlnet") else
+               f"{sampler} 采样器" if sampler not in LITECA_SAMPLERS else
+               f"只有 {steps} 步（10 步以上才有用）" if steps < 10 else "")
+        if why:
+            log(f"LiteCa 步数缓存：这次是{why}，不开")
+        else:
+            opts.append("step-cache=liteca")
+            log(f"LiteCa 步数缓存：开（{steps} 步）")
+    if opts or req.get("options"):
+        req["options"] = opts
+    if SETTINGS.get("video_codec") == "nvenc" and caps.get("nvenc") and not image and not job.get("cut"):
+        req["video_codec"], req["video_preset"] = "auto", "p4"     # auto：显卡编码不可用时 tela 自己退回 libx264
+
+
 def req_steps(req):
     """这次采样几步：knots 有几个点就是几步减一；没写就看 steps；都没有返回 None（tela 默认）。"""
     for o in req.get("options") or []:
@@ -4127,7 +4492,7 @@ def req_steps(req):
 
 def safe_file(path_str):
     try:
-        p = Path(path_str).resolve()
+        p = Path(from_rel_path(str(path_str or ""))).resolve()
     except Exception:
         return None
     for base in (INPUTS.resolve(), OUTPUTS.resolve(), CACHE.resolve()):
@@ -4227,9 +4592,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "not found"}, 404)
         if path == "/api/config":
             return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
+        if path == "/api/depth":
+            return self.send_json({"ok": True, **depth_info()})
+        if path == "/api/skills":
+            import skills_install
+            return self.send_json({"ok": True, "skills": skills_install.status()})
+        if path == "/api/skills/logo":
+            import skills_install
+            p = skills_install.logo(q.get("id", [""])[0], DATA / "client-logos")
+            return self.send_file(p) if p else self.send_json({"ok": False, "error": "没找到图标"}, 404)
+        if path == "/api/skills/zip":
+            import skills_install
+            try:
+                sk, data = skills_install.package(q.get("id", [""])[0])
+            except ValueError as e:
+                return self.send_json({"ok": False, "error": str(e)}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(f"{sk['id']}{'-' + sk['version'] if sk['version'] else ''}.zip"))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
                                    "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
         if path == "/api/refmods":
@@ -4251,7 +4638,7 @@ class Handler(BaseHTTPRequestHandler):
                 dl_snap = dict(PREPROCESS_DL) if PREPROCESS_DL else None
             return self.send_json({
                 "ok": True,
-                **video_preprocess.model_status(),
+                **video_preprocess.model_status(models_dir(), SETTINGS.get("depth_model")),
                 "device": video_preprocess.device_info(_preprocess_cuda_dirs()),
                 "job": job_snap,
                 "download": dl_snap,
@@ -4677,6 +5064,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(agent_ui(str(body["action"]), body.get("args") or {}, body.get("timeout") or 60))
 
     def _enqueue_job_body(self, body, resume_id=None, resume_meta=None):
+        body = absolutize_paths(body) if isinstance(body, dict) else {}
         tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
         if tab not in ("ref", "fl", "t2v", "repair", "stitch", "img"):
             return None, ("未知页面", 400)
@@ -4898,6 +5286,12 @@ class Handler(BaseHTTPRequestHandler):
         opts = dict(body.get("opts")) if isinstance(body.get("opts"), dict) else {}
         opts.setdefault("device_id", gpu_index())
         opts["extra_dirs"] = _preprocess_cuda_dirs()
+        if mode == "face_white":
+            import face_white
+            dm, derr = face_white.pick_model(SETTINGS.get("depth_model"), models_dir())
+            if not dm:
+                return self.send_json({"ok": False, "error": derr}, 400)
+            opts["depth_model"] = dm
         t_sec = float(body.get("t_sec") or 0.0)
         res = video_preprocess.run_preview_subprocess(p, mode, opts, t_sec, probe(p), CACHE)
         return self.send_json({
@@ -4917,6 +5311,12 @@ class Handler(BaseHTTPRequestHandler):
         opts = dict(body.get("opts")) if isinstance(body.get("opts"), dict) else {}
         opts.setdefault("device_id", gpu_index())
         opts["extra_dirs"] = _preprocess_cuda_dirs()
+        if mode == "face_white":
+            import face_white
+            dm, derr = face_white.pick_model(SETTINGS.get("depth_model"), models_dir())
+            if not dm:
+                return self.send_json({"ok": False, "error": derr}, 400)
+            opts["depth_model"] = dm
         with PREPROCESS_LOCK:
             if PREPROCESS_JOB and PREPROCESS_JOB.get("state") == "running":
                 return self.send_json({"ok": False, "error": "已有视频正在预处理，请等待完成或先取消"}, 409)
@@ -5023,6 +5423,48 @@ class Handler(BaseHTTPRequestHandler):
             n = len(QUEUE) + (1 if CURRENT["job"] else 0)
         log(f"收到修脸任务 {job['id'][:6]}：{Path(src['out']).name}" + (f"，排在第 {n} 个" if n > 1 else ""))
         return self.send_json({"ok": True, "id": job["id"]})
+
+    def _queue_from_history(self, maker, what):
+        body = self.read_json()
+        with HIST_LOCK:
+            src = next((h for h in HISTORY if h.get("id") == body.get("id")), None)
+        if not src:
+            return self.send_json({"ok": False, "error": "找不到这条记录"}, 404)
+        try:
+            job = maker(src, body.get("params") or {})
+        except RuntimeError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        with QUEUE_LOCK:
+            QUEUE.append(job)
+            QUEUE_LOCK.notify()
+        log(f"收到{what}任务 {job['id'][:6]}：{Path(src['out']).name}")
+        return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_extend(self):
+        """给历史里的一条成片续写。"""
+        return self._queue_from_history(make_extend_job, "续写")
+
+    def post_api_dub(self):
+        """给历史里的一条成片重新配音（画面不动）。"""
+        return self._queue_from_history(make_dub_job, "配音")
+
+    def _skills_do(self, fn):
+        import skills_install
+        b = self.read_json()
+        try:
+            r = getattr(skills_install, fn)(str(b.get("skill") or ""), str(b.get("client") or ""), DATA / "skill-backups")
+        except ValueError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        except OSError as e:
+            return self.send_json({"ok": False, "error": f"写不进去：{e}。把那个客户端关掉再试，或者用「下载压缩包」手动装"}, 500)
+        log(("装好" if fn == "install" else "卸载") + f" Skills：{r.get('title') or r.get('skill')} → {r.get('client') or ''}" + (f"（旧的备份在 {r['backup']}）" if r.get("backup") else ""))
+        return self.send_json({**r, "skills": skills_install.status()})
+
+    def post_api_skills_install(self):
+        return self._skills_do("install")
+
+    def post_api_skills_uninstall(self):
+        return self._skills_do("uninstall")
 
     def post_api_repair(self):
         """坏段局部夹心重绘：只重画成片中间的指定时间段并双向锚定拼回原长视频。"""
@@ -5232,7 +5674,12 @@ class Handler(BaseHTTPRequestHandler):
             if cd < 0 or cd > 0.5:
                 return self.send_json({"ok": False, "error": "carry 高频抑制须在 0 到 0.5 之间"}, 400)
             SETTINGS["window_carry_damp"] = round(cd, 3)
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "window_blend"):
+        if "depth_model" in body:
+            d = str(body.get("depth_model") or "").strip().strip('"')
+            if d and not Path(d).is_file():
+                return self.send_json({"ok": False, "error": f"找不到这个文件：{d}"})
+            SETTINGS["depth_model"] = d
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)

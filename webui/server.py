@@ -4,6 +4,7 @@
 启停 tela serve、素材上传与素材库、视频截取与截帧、任务队列、进度、历史、设置、GPU 状态。
 """
 import copy
+import errno
 import hashlib
 import json
 import math
@@ -71,11 +72,13 @@ DEFAULT_SETTINGS = {
     "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
+    "sample_preview": "on",  # 采样预览：tela 0.5.26 原生分步 PNG 预览
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
     "spectral": "off",    # 0.5.23 起：Spectral 由粗到细提速，off / on / speed；不兼容的任务自动不用
     "step_cache": "off",  # 0.5.24 起：LiteCa 步数缓存，off / liteca；只对 10 步以上的 euler 类采样起作用
     "video_codec": "libx264",  # 0.5.24 起：成片编码 libx264（CPU）或 nvenc（显卡，失败自动退回 CPU）
     "depth_model": "",    # 人脸白模用的 Depth-Anything-V2 Large 文件；留空 = 在模型目录里找
+    "ui_zoom": "auto",    # 界面缩放（只在 Studio 窗口里起作用）：auto 或 0.5~2
     "window_blend": "warmup",  # 长视频分窗跑法：auto = 自动，pin = 逐窗(seq)，average = 融合(joint)，warmup = 混合(前x步seq+后续joint，默认)
     "window_warmup_steps": 2,  # warmup 模式下前 x 步走 seq（5 帧短前缀），剩余步数走 joint
     "window_carry_damp": 0.15,  # carry 高频抑制（0 关闭，0~0.5，推荐 0.15）：对跨窗接力参考帧做轻度空间平滑，抑制长视频多窗接力的高频噪点累积与过锐化劣化
@@ -259,7 +262,117 @@ try:
 except Exception:
     pass
 save_json(SETTINGS_FILE, SETTINGS)
-TELA_URL = f"http://127.0.0.1:{SETTINGS['tela_port']}"
+_TELA_PORT = [int(SETTINGS.get("tela_port") or 8765)]   # 这次 tela 实际监听的端口（设置的端口被占时会换）
+
+
+ANNOUNCE_URL = os.environ.get("TELA_ANNOUNCE_URL") or "https://dl.fei-hou.net/h3-tela-studio-updates/announce/announce.json"
+ANNOUNCE_FILE = DATA / "announce_cache.json"
+ANNOUNCE = {"t": 0.0, "items": None, "lock": threading.Lock()}
+
+
+def _ann_url(u):
+    u = str(u or "").strip()
+    if u.startswith("https://") or u.startswith("http://127.0.0.1") or u.startswith("http://localhost"):
+        return u[:1000]
+    return ""
+
+
+def _ann_ver(v):
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except ValueError:
+        return None
+
+
+def _ann_clean(raw):
+    out = []
+    for it in (raw or {}).get("items") or []:
+        if not isinstance(it, dict) or not str(it.get("id") or "").strip():
+            continue
+        btns = []
+        for b in it.get("buttons") or []:
+            if isinstance(b, dict) and _ann_url(b.get("url")) and str(b.get("text") or "").strip():
+                btns.append({"text": str(b["text"]).strip()[:24], "url": _ann_url(b["url"])})
+        out.append({"id": str(it["id"]).strip()[:80], "title": str(it.get("title") or "")[:120], "body": str(it.get("body") or "")[:4000],
+                    "media": _ann_url(it.get("media")), "poster": _ann_url(it.get("poster")), "new": bool(it.get("new")),
+                    "buttons": btns[:3], "start": str(it.get("start") or "")[:10], "end": str(it.get("end") or "")[:10],
+                    "min_version": str(it.get("min_version") or ""), "max_version": str(it.get("max_version") or "")})
+    return out[:20]
+
+
+def announcements():
+    with ANNOUNCE["lock"]:
+        if ANNOUNCE["items"] is None:
+            ANNOUNCE["items"] = (load_json(ANNOUNCE_FILE, {}) or {}).get("items") or []
+        if time.time() - ANNOUNCE["t"] > 600:
+            ANNOUNCE["t"] = time.time()
+            try:
+                req = urllib.request.Request(ANNOUNCE_URL, headers={"User-Agent": "FeiHou-H3-tela-Studio/1.0", "Cache-Control": "no-cache"})
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    items = _ann_clean(json.loads(r.read(1 << 20).decode("utf-8-sig")))
+                ANNOUNCE["items"] = items
+                try:
+                    DATA.mkdir(parents=True, exist_ok=True)
+                    save_json(ANNOUNCE_FILE, {"items": items})
+                except OSError:
+                    pass
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    ANNOUNCE["items"] = []
+            except Exception:
+                pass
+        items = list(ANNOUNCE["items"])
+    today, ver = time.strftime("%Y-%m-%d"), _ann_ver(app_version())
+    keep = []
+    for it in items:
+        if (it.get("start") and today < it["start"]) or (it.get("end") and today > it["end"]):
+            continue
+        lo, hi = _ann_ver(it.get("min_version")), _ann_ver(it.get("max_version"))
+        if ver and ((lo and ver < lo) or (hi and ver > hi)):
+            continue
+        keep.append(it)
+    return keep
+
+
+def taeh3_file():
+    """采样预览的清晰版要 TAEH3 小解码模型（tela 在模型目录的 vae_approx/、vae/ 里找）。返回找到的文件名，没有返回空。"""
+    for sub in ("vae_approx", "vae"):
+        for name in ("taeh3_decoder_int8.safetensors", "taeh3.safetensors"):
+            try:
+                if (models_dir() / sub / name).is_file():
+                    return f"{sub}/{name}"
+            except OSError:
+                pass
+    return ""
+
+
+def tela_url():
+    return f"http://127.0.0.1:{_TELA_PORT[0]}"
+
+
+def _port_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pick_tela_port():
+    want = int(SETTINGS.get("tela_port") or 8765)
+    if _port_free(want):
+        return want
+    for port in range(want + 1, want + 60):
+        if _port_free(port):
+            return port
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 def models_dir():
@@ -355,6 +468,10 @@ MODEL_LINKS = [["小肥猴网盘（夸克）", "https://pan.quark.cn/s/73cc0f024
                ["魔搭 ModelScope · Comfy-Org/MiniMax-H3", "https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3"],
                ["Hugging Face · Comfy-Org/MiniMax-H3", "https://huggingface.co/Comfy-Org/MiniMax-H3"],
                ["Hugging Face · Depth-Anything-V2-Large（人脸白模用）", "https://huggingface.co/depth-anything/Depth-Anything-V2-Large"]]
+LORA_LINKS = {n: [["Hugging Face · lightx2v/MiniMax-H3-Turbo", "https://huggingface.co/lightx2v/MiniMax-H3-Turbo/blob/main/" + n],
+                  ["hf-mirror（国内镜像）· lightx2v/MiniMax-H3-Turbo", "https://hf-mirror.com/lightx2v/MiniMax-H3-Turbo/blob/main/" + n],
+                  MODEL_LINKS[0]]
+              for n in ("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors")}
 VAE_NAMES = {"int8": "minimax_h3_video_vae_int8_convrot.safetensors", "fp16": "minimax_h3_video_vae_fp16.safetensors"}
 _VAE_CACHE = {}
 
@@ -519,7 +636,8 @@ def tela_opts():
     new = tela_caps()["new"]          # 老引擎没有这两个参数，改了也不该重启它
     return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
             str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto",
-            str(gpu_index()), str(SETTINGS.get("spark_reuse") or "auto"))
+            str(gpu_index()), str(SETTINGS.get("spark_reuse") or "auto"),
+            str(SETTINGS.get("sample_preview") or "on") if tela_caps().get("preview") else "off")
 
 
 def _hardlink(src, dst):
@@ -625,6 +743,9 @@ def tela_fail_hint(tail):
         what = {"text encoder": "文本编码器", "video vae": "视频 VAE", "audio vae": "音频 VAE", "image vae": "生图 VAE"}.get(m.group(1).lower(), "VAE")
         f = Path(m.group(2).strip())
         return f"模型目录里缺少{what}：把 {f.name} 放到 {f.parent}。这个文件在模型包里；自己下载的话，文件名必须完全一样。"
+    m = re.search(r"failed to bind [\d.]+:(\d+)", text)
+    if m:
+        return f"tela 用不了端口 {m.group(1)}：刚好被别的程序抢先占了。再点一次生成，工作台会自动换一个空的端口"
     return ""
 
 
@@ -815,6 +936,7 @@ def tela_caps():
             "legacy_flag": b"allow-legacy-render" in blob,
             "multi_audio": b"multiple voice refs" in blob,
             "new": b"allow-legacy-render" in blob,   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+            "preview": (b"X-Tela-Preview-Step" in blob or b"sampling previews are off" in blob or b"/preview" in blob),
             "async_preview": b"/preview" in blob and b"/cancel" in blob,
             "refmod_present": b"refmod-present" in blob,
             "allow_local_paths": b"allow-local-paths" in blob,
@@ -1916,6 +2038,25 @@ def scan_models():
 EXTRA_DIRS = {"latent_upscalers": ("latent_upscale_models",), "controlnets": ("model_patches",), "dials": ("dials", "loras/dials")}
 
 
+LATENT_UPS_KEYS = ("conv_in.weight", "conv_in.bias", "in_blocks.0.emb_layers.1.weight", "in_blocks.1.dwconv.weight",
+                   "conv_out.weight", "conv_out.bias", "embed.0.weight", "embed.0.bias", "embed.2.weight", "embed.2.bias",
+                   "norm_out.weight", "norm_out.bias")
+_LUPS_OK = {}
+
+
+def latent_upscaler_ok(p):
+    """这个文件是不是 tela 能用的 H3 latent 放大模型：只读文件头，按大小和修改时间缓存。"""
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    k = (str(p), st.st_size, st.st_mtime)
+    if k not in _LUPS_OK:
+        h = st_header(p)
+        _LUPS_OK[k] = bool(h) and all(x in h for x in LATENT_UPS_KEYS)
+    return _LUPS_OK[k]
+
+
 def scan_extras(m=None):
     """0.5.20 的新模型：latent 放大模型、ControlNet、dial，以及像素超分（RelayVSR / SeedVR2）有没有对应的文件。"""
     m = m or models_dir()
@@ -1930,6 +2071,8 @@ def scan_extras(m=None):
                 low = p.name.lower()
                 if key == "latent_upscalers" and not ("h3" in low or "minimax" in low):
                     continue                     # LTX 之类别家的放大模型 tela 用不了
+                if key == "latent_upscalers" and not latent_upscaler_ok(p):
+                    continue                     # 名字像、但不是 tela 认的格式（缺必需的权重），选了也会报错
                 if key == "controlnets" and not ("h3" in low or "minimax" in low):
                     continue
                 items.append({"file": f"{d}/{p.relative_to(base).as_posix()}", "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
@@ -2022,6 +2165,37 @@ def trim_memory():
 
 
 GPUS = []     # 所有显卡：[{index, name, mem_total}]
+
+
+def vram_reserve_gb(total_mb):
+    """「自动」时给桌面和别的程序留多少显存：24 GB 以下的卡留 1~2 GB（8 GB 及以下留 1，其余留 1.5），24 GB 及以上留 2 GB。"""
+    nominal = round(total_mb / 1024)
+    return 2.0 if nominal >= 24 else 1.0 if nominal <= 8 else 1.5
+
+
+def auto_vram_budget():
+    """设置里显存上限选「自动」时实际给 tela 的上限：显卡显存减去保留量，按 256 MB 取整。读不到显卡就交给 tela。"""
+    g = next((x for x in GPUS if x["index"] == gpu_index()), GPUS[0] if GPUS else None)
+    mb = (g or {}).get("mem_total", 0)
+    if not mb:
+        return ""
+    return f"{max(3072, int(mb - vram_reserve_gb(mb) * 1024) // 256 * 256)}mb"
+
+
+def vram_flag():
+    """设置里的显存上限 → 传给 tela 的 --vram-budget 值；空 = 不传（不限制）。"""
+    v = str(SETTINGS.get("vram_budget") or "auto").strip().lower()
+    if v == "auto":
+        return auto_vram_budget()
+    if v == "unlimited":
+        return ""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(gb|mb)", v)
+    if not m:
+        return auto_vram_budget()
+    x = float(m.group(1))
+    if m.group(2) == "mb":
+        return f"{int(x)}mb"
+    return f"{int(x)}gb" if x == int(x) else f"{int(x * 1024)}mb"
 
 
 def _preprocess_cuda_dirs():
@@ -2199,11 +2373,17 @@ class TelaServe:
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
-            cmd += ["--spark", self.spark, "--preview", "off"]
+            pv = "on" if tela_caps().get("preview") and SETTINGS.get("sample_preview", "on") != "off" else "off"
+            cmd += ["--spark", self.spark, "--preview", pv]
             if tela_caps().get("reblock") and SETTINGS.get("spark_reuse") in ("on", "off"):
                 cmd += ["--spark-reblock-reuse", SETTINGS["spark_reuse"]]
-            if SETTINGS.get("vram_budget", "auto") != "auto":
-                cmd += ["--vram-budget", SETTINGS["vram_budget"]]
+            vb = vram_flag()
+            if vb:
+                cmd += ["--vram-budget", vb]
+                if str(SETTINGS.get("vram_budget") or "auto") == "auto":
+                    log(f"显存上限选的自动：这块卡按 {vb} 给 tela，留出余量给桌面和别的程序，免得显存挤满后变得很慢")
+            else:
+                log("显存上限选的不限制：tela 会用满显存，桌面和别的程序抢显存时可能慢几十倍")
             if SETTINGS.get("preload_codecs", "auto") in ("on", "off"):
                 cmd += ["--preload-codecs", SETTINGS["preload_codecs"]]
             if tela_caps()["legacy_flag"]:
@@ -2219,10 +2399,20 @@ class TelaServe:
                 if te_pick and te_pick.is_file():
                     cmd += ["--text-encoder", ascii_path(te_pick)]   # 自选的文本编码器直接指给 tela，格式由它自己认
             extra = (SETTINGS.get("extra_args") or "").split()
-            cmd += extra + ["--listen", f"127.0.0.1:{SETTINGS['tela_port']}"]
+            want = int(SETTINGS.get("tela_port") or 8765)
+            kill_stale_tela(want, quiet=True)
+            if _TELA_PORT[0] != want:
+                kill_stale_tela(_TELA_PORT[0], quiet=True)
+            port = pick_tela_port()
+            if port != want:
+                msg = (f"端口 {want} 被别的程序占着，或者被 Windows 保留了（开过 Hyper-V、WSL、Docker 常见），"
+                       f"tela 改用端口 {port}")
+                log(msg)
+                self._push("[工作台] " + msg)
+            _TELA_PORT[0] = port
+            cmd += extra + ["--listen", f"127.0.0.1:{port}"]
             self._push("$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
             self.last_launch = (list(cmd), {k: env.get(k, "") for k in ("TELA_CACHE", "TEMP", "TMP")})
-            kill_stale_tela(SETTINGS["tela_port"], quiet=True)
             try:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, cwd=ascii_path(TELA_HOME),
@@ -2285,7 +2475,7 @@ class TelaServe:
 
     def fetch_health(self):
         try:
-            with urllib.request.urlopen(TELA_URL + "/health", timeout=2) as r:
+            with urllib.request.urlopen(tela_url() + "/health", timeout=2) as r:
                 self.health = json.loads(r.read().decode("utf-8"))
                 return self.health
         except Exception:
@@ -2297,7 +2487,7 @@ class TelaServe:
 
     def post_status(self, path, obj=None, timeout=None):
         data = json.dumps(tela_paths(obj) if obj is not None else {}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(TELA_URL + path, data=data, method="POST",
+        req = urllib.request.Request(tela_url() + path, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Content-Length": str(len(data))})
         try:
@@ -2314,7 +2504,7 @@ class TelaServe:
             return 0, {"ok": False, "error": str(e)}
 
     def get_json(self, path, timeout=10):
-        req = urllib.request.Request(TELA_URL + path, method="GET")
+        req = urllib.request.Request(tela_url() + path, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read().decode("utf-8", "replace"))
@@ -2327,7 +2517,7 @@ class TelaServe:
             return 0, {"ok": False, "error": str(e)}
 
     def get_bytes(self, path, timeout=10):
-        req = urllib.request.Request(TELA_URL + path, method="GET")
+        req = urllib.request.Request(tela_url() + path, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 hdrs = {k.lower(): v for k, v in r.headers.items()}
@@ -2372,6 +2562,42 @@ def stage_from_log(lines, prev):
         elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low or low.startswith("refmod "):
             stage = "编码" if stage in ("准备", "编码") else stage
     return stage
+
+
+TE_LOAD_TAGS = ("text_weights", "text_w4", "text_w4a8", "text_nvfp4", "text_bf16")
+
+
+def enc_detail(lines, prev=None):
+    d = dict(prev or {})
+    for line in lines:
+        low = line.strip().lower()
+        if not low:
+            continue
+        tag = low.split(None, 1)[0].strip("[]:")
+        if tag == "text_encoder" and "prefix=" in low:
+            d["sub"] = "加载文本编码器、编码提示词"
+        elif tag in TE_LOAD_TAGS:
+            d["sub"] = "编码提示词"
+        elif (tag == "text_encoder" and "prompt_cache=hit" in low) or (tag == "codecs" and "text_encoder after encode" in low):
+            d["sub"] = "编码参考图和视频"
+        elif tag == "cache" and "prompt=" in low:
+            d["sub"] = "加载主模型、准备采样"
+        elif tag in ("dit_load", "dit_stream"):
+            d["sub"] = "加载主模型、准备采样"
+        if "weight_spill" in low or "degraded to disk" in low or ("host_ram_budget" in low and "stream" in low):
+            d["slow"] = "内存不够，tela 正在借硬盘中转，会慢很多"
+    return d
+
+
+def calib_running(lines):
+    start = done = -1
+    for i, line in enumerate(lines):
+        low = line.lower()
+        if "calibrating" in low and "cache miss" in low:
+            start = i
+        elif "calibrated & cached" in low or "calibrated and cached" in low:
+            done = i
+    return start > done
 
 
 def win_from_log(lines, prev=None):
@@ -2646,8 +2872,9 @@ def list_resumes():
     return valid
 
 
-def merge_videos(files, out):
+def merge_videos(files, out, keeps=None):
     """把几段成片按顺序接成一个视频：尺寸统一成第一段的，24 帧/秒。每段都有声音才带声音。"""
+    keeps = keeps or [None] * len(files)
     metas = [probe(f) for f in files]
     w, h = int(metas[0].get("width") or 0), int(metas[0].get("height") or 0)
     if not w or not h:
@@ -2659,9 +2886,12 @@ def merge_videos(files, out):
         cmd += ["-i", str(f)]
     fc = ""
     for i in range(len(files)):
-        fc += f"[{i}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];"
+        k = keeps[i]
+        vt = f"trim=duration={k:.3f},setpts=PTS-STARTPTS," if k else ""
+        at = f"atrim=duration={k:.3f},asetpts=PTS-STARTPTS," if k else ""
+        fc += f"[{i}:v]{vt}fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];"
         if audio:
-            fc += f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}];"
+            fc += f"[{i}:a]{at}aresample=48000,aformat=channel_layouts=stereo[a{i}];"
     fc += "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(len(files)))
     fc += f"concat=n={len(files)}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
     cmd += ["-filter_complex", fc, "-map", "[v]"] + (["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] if audio else [])
@@ -2688,41 +2918,46 @@ def run_copy(job):
 
 
 def chain_done(job):
-    """分镜 md 的一块跑完：记下成片；最后一块跑完后按顺序合并，合并结果单独记一条历史。"""
+    """分镜 md / 按镜头分段的一块跑完：记下成片；最后一块跑完后按顺序合并，合并结果单独记一条历史。"""
     ch = job.get("chain") or {}
     cid = ch.get("id")
     if not cid:
         return
     outs = CHAINS.setdefault(cid, {})
+    what = "按镜头分段" if ch.get("shots") else "分镜 md"
     if job.get("status") == "done" and job.get("out") and Path(job["out"]).is_file():
-        outs[int(ch.get("index") or 0)] = job["out"]
+        try:
+            keep = float(ch.get("keep") or 0) or None
+        except (TypeError, ValueError):
+            keep = None
+        outs[int(ch.get("index") or 0)] = (job["out"], keep)
     if not ch.get("last"):
         return
     CHAINS.pop(cid, None)
     total = int(ch.get("total") or 0)
     if not ch.get("merge") or job.get("cancel") or len(outs) < 2:
         return
-    files = [outs[i] for i in sorted(outs)]
+    files, keeps = [outs[i][0] for i in sorted(outs)], [outs[i][1] for i in sorted(outs)]
     if len(files) < total:
-        log(f"分镜 md：{total} 块里有 {total - len(files)} 块没有成片，合并结果里会缺这些块")
+        log(f"{what}：{total} 段里有 {total - len(files)} 段没有成片，合并结果里会缺这些段")
     t0 = time.time()
     out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{cid[:6]}_merged.mp4"
     try:
-        log(f"分镜 md：合并 {len(files)} 块…")
-        merge_videos(files, out)
+        log(f"{what}：合并 {len(files)} 段…")
+        merge_videos(files, out, keeps)
     except Exception as e:
-        log(f"分镜 md：合并失败：{e}")
+        log(f"{what}：合并失败：{e}")
         return
     meta = probe(out)
     rec = {"id": uuid.uuid4().hex, "tab": job["tab"], "status": "done", "error": None, "form": job.get("form"), "profile": job.get("profile"),
-           "request": {"prompt": f"分镜 md 合并 · {len(files)} 块", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
+           "request": {"prompt": f"{what}合并 · {len(files)} 段", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
            "trim": None, "cut": None, "expand": False, "prompt_sent": None, "request_sent": None,
            "out": str(out), "out_meta": meta, "poster": make_poster(out, "video"), "result": None, "merged": True,
            "created_at": t0, "started_at": t0, "render_started": t0, "finished_at": time.time(), "star": False}
     with HIST_LOCK:
         HISTORY.insert(0, rec)
     save_history()
-    log(f"分镜 md：已合并成 {out.name}")
+    log(f"{what}：已合并成 {out.name}")
 
 
 def _extract_last_frame_png(prev_out, jid):
@@ -3212,7 +3447,7 @@ SCENE_RE = re.compile(r"(场景|背景|环境)[^。；;\n]{0,12}<Picture\s*(\d+)
 #   中文通用模板、英文一句话、tela 文档示例那种英文六段式，CFG 1 时全部原样照抄参考视频；
 #   下面这份英文模板 + CFG 1.5 + 反向提示词，两个种子都整段换成功，没有多出图里没有的配饰。
 #   模板里不写任何具体外观；提到“项链”“耳环”这类词会让成片凭空多出这些东西，所以只保留眼镜这一条。
-REPLACE_CFG = 1.5
+REPLACE_CFG = 1.0          # 2.4 起和 ComfyUI 原生工作流一样用 1（1.5 时每步算两遍，慢一倍）
 REPLACE_NEG = "the original performer from the guide video, unchanged face, unchanged clothes"      # 英文模板用
 REPLACE_NEG_ZH = "参考视频里原来的表演者，没有变化的脸，没有变化的衣服"
 REPLACE_MARK = "<Subject 1>：<Picture 1> 里的人物"      # 中文人物替换模板的开头，用来认出“这是自动补齐的人物替换”
@@ -4170,12 +4405,15 @@ def _fetch_job_preview(job, vid_id):
         tmp.write_bytes(png)
         os.replace(tmp, p)
         job["preview_path"] = str(p)
-        if hdrs.get("x-preview-seq"):
-            job["preview_seq"] = int(hdrs["x-preview-seq"])
-        if hdrs.get("x-preview-step"):
-            job["preview_step"] = int(hdrs["x-preview-step"])
-        if hdrs.get("x-preview-steps"):
-            job["preview_steps"] = int(hdrs["x-preview-steps"])
+        seq = hdrs.get("x-tela-preview-seq") or hdrs.get("x-preview-seq")
+        step = hdrs.get("x-tela-preview-step") or hdrs.get("x-preview-step")
+        steps = hdrs.get("x-tela-preview-steps") or hdrs.get("x-preview-steps")
+        if seq:
+            job["preview_seq"] = int(seq)
+        if step:
+            job["preview_step"] = int(step)
+        if steps:
+            job["preview_steps"] = int(steps)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -4190,6 +4428,7 @@ def _run_video_async(job, req):
     if code >= 400 or not vid_id:
         return {"ok": False, "error": _extract_tela_err(res)}
     job["tela_video_id"] = vid_id
+    job["tela_pct"] = None
     job["progress"] = int(res.get("progress") or 0)
     cancel_sent = False
     last_seq = int(job.get("preview_seq") or 0)
@@ -4206,7 +4445,9 @@ def _run_video_async(job, req):
             return {"ok": False, "error": f"查询进度失败：HTTP {scode}"}
         if isinstance(st, dict) and st.get("status"):
             if st.get("progress") is not None:
-                job["progress"] = max(0, min(100, int(st.get("progress") or 0)))
+                p_int = max(0, min(100, int(st.get("progress") or 0)))
+                job["progress"] = p_int
+                job["tela_pct"] = p_int
             pstep = int(st.get("preview_step") or 0)
             psteps = int(st.get("preview_steps") or 0)
             pseq = int(st.get("preview_seq") or 0)
@@ -4216,7 +4457,7 @@ def _run_video_async(job, req):
                 job["preview_steps"] = psteps
             status = st.get("status")
             if status == "in_progress":
-                if pstep > 0 and job["stage"] in ("准备", "编码"):
+                if (pstep > 0 or pseq > 0) and job["stage"] in ("准备", "编码"):
                     job["stage"] = "采样"
                 if psteps > 0 and pstep >= psteps and job["progress"] >= 92:
                     job["stage"] = "解码"
@@ -4591,9 +4832,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(p, download=q.get("dl", ["0"])[0] == "1")
             return self.send_json({"ok": False, "error": "not found"}, 404)
         if path == "/api/config":
-            return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
+            return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models(), "model_links": MODEL_LINKS, "lora_links": LORA_LINKS})
         if path == "/api/depth":
             return self.send_json({"ok": True, **depth_info()})
+        if path == "/api/announce":
+            return self.send_json({"ok": True, "items": announcements()})
         if path == "/api/skills":
             import skills_install
             return self.send_json({"ok": True, "skills": skills_install.status()})
@@ -4616,8 +4859,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
-                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "auto_vram": auto_vram_budget(), "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
+                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(), "taeh3": taeh3_file(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
         if path == "/api/refmods":
             return self.send_json({"ok": True, "refmods": list_refmods(), "dir": str(refmod_dir())})
@@ -4649,6 +4892,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "job": snap})
         if path == "/api/status":
             return self.send_json(self.status())
+        if path == "/api/preview":
+            return self.job_preview(q.get("id", [""])[0], q.get("have", [""])[0])
         if path == "/api/jobs/preview":
             jid = q.get("id", [""])[0]
             cur = CURRENT["job"]
@@ -4702,6 +4947,49 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "items": items})
         return self.send_json({"ok": False, "error": "not found"}, 404)
 
+    def job_preview(self, jid, have):
+        """转发 tela 0.5.26 原生分步 PNG 预览（或兼容旧版 MP4 预览）。204=暂无新步；404=未开启预览。"""
+        cur = CURRENT["job"]
+        if not tela_caps().get("preview") or SETTINGS.get("sample_preview", "on") == "off":
+            return self.send_json({"ok": False, "error": "采样预览没开"}, 404)
+        vid = cur.get("tela_video_id") if cur and cur.get("id") == jid else None
+        data, ctype, step, steps, seq, kind = None, "image/png", "", "", "", "png"
+        if vid:
+            code, hdrs, raw = TELA.get_bytes(f"/v1/videos/{vid}/preview", timeout=15)
+            if code == 200 and raw:
+                ctype = (hdrs.get("content-type") or "image/png").split(";", 1)[0].strip().lower()
+                step = hdrs.get("x-tela-preview-step") or hdrs.get("x-preview-step") or ""
+                steps = hdrs.get("x-tela-preview-steps") or hdrs.get("x-preview-steps") or ""
+                seq = hdrs.get("x-tela-preview-seq") or hdrs.get("x-preview-seq") or step
+                kind = hdrs.get("x-preview-kind") or ("png" if ctype.startswith("image/") else "neural")
+                token = seq or step
+                if token and token != have:
+                    data = raw
+        if not data and cur and cur.get("id") == jid:
+            pp = cur.get("preview_path")
+            cseq = str(cur.get("preview_seq") or "")
+            if pp and Path(pp).is_file() and cseq and cseq != have:
+                data = Path(pp).read_bytes()
+                ctype, kind = "image/png", "png"
+                step = str(cur.get("preview_step") or "")
+                steps = str(cur.get("preview_steps") or "")
+                seq = cseq
+        if not data:
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Step", step)
+        self.send_header("X-Steps", steps)
+        self.send_header("X-Seq", seq)
+        self.send_header("X-Kind", kind)
+        self.end_headers()
+        self.wfile.write(data)
+
     def status(self):
         if TELA.alive() and TELA.state == "ready" and not CURRENT["job"]:
             TELA.fetch_health()
@@ -4718,17 +5006,26 @@ class Handler(BaseHTTPRequestHandler):
                 if new > 0:
                     seen = lines[-min(new, len(lines)):]
                     cur["stage"] = stage_from_log(seen, cur.get("stage", "编码"))
+                    cur["enc"] = enc_detail(seen)
                     w = win_from_log(seen)
                     if w:
                         old = cur.get("win") or {}
                         if w.get("frac") != old.get("frac") or w.get("n") != old.get("n") or w.get("w") != old.get("w") or w.get("s") != old.get("s"):
-                            cur["win_t"] = time.time()            # 这一份活刚跑完的时间，界面用它在两行日志之间平滑地走
+                            cur["win_t"] = time.time()
                         cur["win"] = w
                         if w.get("phase") and cur["stage"] in ("编码", "准备"):
                             cur["stage"] = "采样"
+                p = cur.get("tela_pct")
+                if p is not None and cur["stage"] in ("准备", "编码", "采样"):
+                    cur["stage"] = "解码" if p >= 86 else "采样" if p >= 18 else cur["stage"]
                 brief["stage"] = cur["stage"]
+                brief["tela_pct"] = p
+                e = cur.get("enc") or {}
+                brief["enc_sub"] = e.get("sub") if cur["stage"] == "编码" else None
+                brief["slow"] = e.get("slow")
                 brief["win"] = dict(cur["win"], age=round(time.time() - cur.get("win_t", time.time()), 2)) if cur.get("win") else None
             brief["last_log"] = lines[-1] if lines else ""
+            brief["calib"] = calib_running(lines[-80:])
         with QUEUE_LOCK:
             queued = [job_brief(j) for j in QUEUE]
         prof = TELA.profile
@@ -4740,6 +5037,7 @@ class Handler(BaseHTTPRequestHandler):
                      "refmod_present": tela_caps()["refmod_present"],
                      "allow_local_paths": tela_caps()["allow_local_paths"],
                      "window_checkpoint": tela_caps()["window_checkpoint"],
+                     "preview_on": SETTINGS.get("sample_preview", "on") != "off",
                      "caps": {k: v for k, v in tela_caps().items() if k not in ("legacy_flag",)}, "driver": GPU.get("driver") or "",
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
@@ -5365,7 +5663,8 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_open_url(self):
         """用系统浏览器打开模型下载页。只开名单里的地址。"""
         url = str(self.read_json().get("url") or "")
-        if url not in [u for _, u in MODEL_LINKS]:
+        ann = [b["url"] for it in (ANNOUNCE["items"] or []) for b in it.get("buttons") or []]
+        if url not in [u for _, u in MODEL_LINKS] + [u for L in LORA_LINKS.values() for _, u in L] + ann:
             return self.send_json({"ok": False, "error": "不在名单里的地址"}, 400)
         try:
             os.startfile(url)
@@ -5679,7 +5978,26 @@ class Handler(BaseHTTPRequestHandler):
             if d and not Path(d).is_file():
                 return self.send_json({"ok": False, "error": f"找不到这个文件：{d}"})
             SETTINGS["depth_model"] = d
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec", "window_blend"):
+        if "vram_budget" in body and body["vram_budget"] is not None:
+            vb = str(body["vram_budget"]).strip().lower()
+            if not (vb in ("auto", "unlimited") or re.fullmatch(r"\d+(\.\d+)?(gb|mb)", vb)):
+                return self.send_json({"ok": False, "error": f"显存上限的值不对：{body['vram_budget']}（可以是 auto、unlimited 或 9.5gb 这样的数）"})
+            body["vram_budget"] = vb
+        if "gpu_limit" in body and body["gpu_limit"] is not None:
+            gl = str(body["gpu_limit"]).strip().lower().rstrip("%")
+            if not (gl == "off" or (gl.isdigit() and 10 <= int(gl) <= 100)):
+                return self.send_json({"ok": False, "error": f"GPU 占用上限的值不对：{body['gpu_limit']}（10~100 或 off）"})
+            body["gpu_limit"] = "off" if gl in ("off", "100") else gl
+        if "ui_zoom" in body and body["ui_zoom"] is not None:
+            z = str(body["ui_zoom"]).strip().lower()
+            try:
+                ok = z == "auto" or 0.5 <= float(z) <= 2
+            except ValueError:
+                ok = False
+            if not ok:
+                return self.send_json({"ok": False, "error": f"界面缩放的值不对：{body['ui_zoom']}（auto 或 0.5~2）"})
+            SETTINGS["ui_zoom"] = z
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "notify_sound", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec", "sample_preview", "window_blend"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)
